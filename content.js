@@ -6,7 +6,7 @@ window.__AI_TELEGRAM_BRIDGE_CONTENT_LOADED__ = true;
 
 // content.js v5.0
 // Claude, ChatGPT, Gemini, Telegram 범용 지원
-const CTB_RUNTIME_BUILD = '063-26-test';
+const CTB_RUNTIME_BUILD = '064-4-test';
 
 console.log(
   '[CTB] content runtime ' +
@@ -7781,36 +7781,36 @@ function ctbPanelPositionSessionKey(
   return 'ctb_tab_position_' + storageKey;
 }
 
+function ctbPanelPersistentKey(storageKey) {
+  return SITE === 'chatgpt'
+    ? 'ctb_gpt_saved_' + storageKey
+    : storageKey;
+}
+
 function ctbStorePanelPosition(
   storageKey,
   position
 ) {
-  if (!storageKey || !position) {
-    return false;
-  }
+  if (!storageKey || !position) return false;
 
   if (SITE === 'chatgpt') {
     try {
       sessionStorage.setItem(
-        ctbPanelPositionSessionKey(
-          storageKey
-        ),
+        ctbPanelPositionSessionKey(storageKey),
         JSON.stringify(position)
       );
-
-      return true;
     } catch (error) {
-      console.warn(
-        '[CTB] 탭 위치 저장 실패',
-        error?.message || ''
-      );
-
-      return false;
+      console.warn('[CTB] 탭 위치 저장 실패', error?.message || '');
     }
   }
 
   chrome.storage.local.set({
-    [storageKey]: position
+    [ctbPanelPersistentKey(storageKey)]: position
+  }, function() {
+    const error = chrome.runtime.lastError;
+    if (error) {
+      console.warn('[CTB] 위치 영구 저장 실패', error.message);
+    }
   });
 
   return true;
@@ -7820,32 +7820,11 @@ function ctbReadPanelPosition(
   storageKey,
   sharedPosition
 ) {
-  if (SITE !== 'chatgpt') {
-    return sharedPosition || null;
-  }
-
-  try {
-    const raw = sessionStorage.getItem(
-      ctbPanelPositionSessionKey(
-        storageKey
-      )
-    );
-
-    if (!raw) {
-      return null;
-    }
-
-    const position =
-      JSON.parse(raw);
-
+  const validate = function(position) {
     if (
       !position ||
-      !Number.isFinite(
-        Number(position.left)
-      ) ||
-      !Number.isFinite(
-        Number(position.top)
-      )
+      !Number.isFinite(Number(position.left)) ||
+      !Number.isFinite(Number(position.top))
     ) {
       return null;
     }
@@ -7854,9 +7833,31 @@ function ctbReadPanelPosition(
       left: Number(position.left),
       top: Number(position.top)
     };
-  } catch (error) {
-    return null;
+  };
+
+  if (SITE !== 'chatgpt') {
+    return validate(sharedPosition);
   }
+
+  const sessionKey = ctbPanelPositionSessionKey(storageKey);
+
+  try {
+    const raw = sessionStorage.getItem(sessionKey);
+    if (raw) {
+      const saved = validate(JSON.parse(raw));
+      if (saved) return saved;
+    }
+  } catch (error) {}
+
+  const saved = validate(sharedPosition);
+
+  if (saved) {
+    try {
+      sessionStorage.setItem(sessionKey, JSON.stringify(saved));
+    } catch (error) {}
+  }
+
+  return saved;
 }
 
 function savePanelPosition(
@@ -8024,24 +8025,38 @@ function readPanelUiState(storageKey, storedState) {
   }
 
   try {
-    return normalizePanelUiState(
-      sessionStorage.getItem(storageKey)
-    );
-  } catch (error) {
-    return 'normal';
-  }
+    const saved = sessionStorage.getItem(storageKey);
+
+    if (saved !== null) {
+      return normalizePanelUiState(saved);
+    }
+  } catch (error) {}
+
+  const state = normalizePanelUiState(storedState);
+
+  try {
+    sessionStorage.setItem(storageKey, state);
+  } catch (error) {}
+
+  return state;
 }
 
 function persistPanelUiState(storageKey, state) {
+  const nextState = normalizePanelUiState(state);
+
   if (isSessionPanelUiState(storageKey)) {
     try {
-      sessionStorage.setItem(storageKey, state);
+      sessionStorage.setItem(storageKey, nextState);
     } catch (error) {}
-    return;
   }
 
   chrome.storage.local.set({
-    [storageKey]: state
+    [ctbPanelPersistentKey(storageKey)]: nextState
+  }, function() {
+    const error = chrome.runtime.lastError;
+    if (error) {
+      console.warn('[CTB] 패널 상태 영구 저장 실패', error.message);
+    }
   });
 }
 
@@ -9426,6 +9441,8 @@ function injectAIWidget() {
   let ctbPanelSenderTabId = 0;
   const CTB_GPT_TAB_SETTINGS_PREFIX =
     'bridge_gpt_tab_settings_';
+  const CTB_GPT_SAVED_SETTINGS_KEY =
+    'bridge_gpt_saved_settings';
 
   let ctbGptTabSettingsReady = SITE !== 'chatgpt';
   let ctbGptTabSettingsLoadRequest = 0;
@@ -9445,6 +9462,7 @@ function injectAIWidget() {
     chrome.storage.local.get(
       [
         key,
+        CTB_GPT_SAVED_SETTINGS_KEY,
         'bridge_autosend_ai',
         'bridge_auto_return_enabled'
       ],
@@ -9458,16 +9476,45 @@ function injectAIWidget() {
         }
 
         const saved = result?.[key];
+        const fallback = result?.[CTB_GPT_SAVED_SETTINGS_KEY];
 
-        autoCheck.checked =
-          typeof saved?.autoSend === 'boolean'
-            ? saved.autoSend
-            : result?.bridge_autosend_ai !== false;
+        const settings = {
+          autoSend:
+            typeof saved?.autoSend === 'boolean'
+              ? saved.autoSend
+              : typeof fallback?.autoSend === 'boolean'
+                ? fallback.autoSend
+                : result?.bridge_autosend_ai !== false,
 
-        autoReturnCheck.checked =
-          typeof saved?.autoReturn === 'boolean'
-            ? saved.autoReturn
-            : result?.bridge_auto_return_enabled === true;
+          autoReturn:
+            typeof saved?.autoReturn === 'boolean'
+              ? saved.autoReturn
+              : typeof fallback?.autoReturn === 'boolean'
+                ? fallback.autoReturn
+                : result?.bridge_auto_return_enabled === true
+        };
+
+        autoCheck.checked = settings.autoSend;
+        autoReturnCheck.checked = settings.autoReturn;
+
+        // 신규 탭의 상속값을 해당 탭에 저장하여
+        // 다른 탭의 설정 변경에 영향을 받지 않도록 한다.
+        if (
+          typeof saved?.autoSend !== 'boolean' ||
+          typeof saved?.autoReturn !== 'boolean'
+        ) {
+          chrome.storage.local.set({
+            [key]: settings
+          }, function() {
+            const error = chrome.runtime.lastError;
+            if (error) {
+              console.warn(
+                '[CTB] GPT 탭 설정 저장 실패',
+                error.message
+              );
+            }
+          });
+        }
 
         ctbGptTabSettingsReady = true;
         autoCheck.disabled = false;
@@ -9491,10 +9538,21 @@ function injectAIWidget() {
       CTB_GPT_TAB_SETTINGS_PREFIX +
       ctbPanelSenderTabId;
 
+    const settings = {
+      autoSend: autoCheck.checked,
+      autoReturn: autoReturnCheck.checked
+    };
+
     chrome.storage.local.set({
-      [key]: {
-        autoSend: autoCheck.checked,
-        autoReturn: autoReturnCheck.checked
+      [key]: settings,
+      [CTB_GPT_SAVED_SETTINGS_KEY]: settings
+    }, function() {
+      const error = chrome.runtime.lastError;
+      if (error) {
+        console.warn(
+          '[CTB] GPT 설정 영구 저장 실패',
+          error.message
+        );
       }
     });
   }
@@ -11537,10 +11595,10 @@ if (SITE === 'telegram' || SITE) {
     chrome.storage.local.get(
       [
         'widget_state',
-        'widgetUiState_ai',
-        'widgetUiState_tg',
-        'widgetPos_ai',
-        'widgetPos_tg'
+        ctbPanelPersistentKey('widgetUiState_ai'),
+        ctbPanelPersistentKey('widgetUiState_tg'),
+        ctbPanelPersistentKey('widgetPos_ai'),
+        ctbPanelPersistentKey('widgetPos_tg')
       ],
       function(res) {
         const aiPanel =
@@ -11559,7 +11617,7 @@ if (SITE === 'telegram' || SITE) {
             'widgetUiState_ai',
             readPanelUiState(
               'widgetUiState_ai',
-              res?.widgetUiState_ai || 'normal'
+              res?.[ctbPanelPersistentKey('widgetUiState_ai')]
             ),
             false
           );
@@ -11567,7 +11625,7 @@ if (SITE === 'telegram' || SITE) {
           const aiPosition =
             ctbReadPanelPosition(
               'widgetPos_ai',
-              res?.widgetPos_ai
+              res?.[ctbPanelPersistentKey('widgetPos_ai')]
             );
 
           if (aiPosition) {
@@ -11585,7 +11643,7 @@ if (SITE === 'telegram' || SITE) {
             'widgetUiState_tg',
             readPanelUiState(
               'widgetUiState_tg',
-              res?.widgetUiState_tg || 'normal'
+              res?.[ctbPanelPersistentKey('widgetUiState_tg')]
             ),
             false
           );
@@ -11593,7 +11651,7 @@ if (SITE === 'telegram' || SITE) {
           const tgPosition =
             ctbReadPanelPosition(
               'widgetPos_tg',
-              res?.widgetPos_tg
+              res?.[ctbPanelPersistentKey('widgetPos_tg')]
             );
 
           if (tgPosition) {
