@@ -6,7 +6,7 @@ window.__AI_TELEGRAM_BRIDGE_CONTENT_LOADED__ = true;
 
 // content.js v5.0
 // Claude, ChatGPT, Gemini, Telegram 범용 지원
-const CTB_RUNTIME_BUILD = '064-4-test';
+const CTB_RUNTIME_BUILD = '065-1-test';
 
 console.log(
   '[CTB] content runtime ' +
@@ -2120,6 +2120,35 @@ function chatgpt_composerLooksComplete(
  );
 }
 
+function chatgpt_getAutoReturnPayloadMode(
+ currentText,
+ expectedText,
+ attachmentState,
+ initialAttachmentCount
+) {
+ if (
+ initialAttachmentCount !== 0 ||
+ !expectedText ||
+ !attachmentState ||
+ attachmentState.busy
+ ) {
+ return '';
+ }
+
+ if (attachmentState.count > initialAttachmentCount) {
+ return currentText === '' ? 'attachment' : '';
+ }
+
+ if (
+ attachmentState.count === initialAttachmentCount &&
+ currentText === expectedText
+ ) {
+ return 'inline';
+ }
+
+ return '';
+}
+
 function chatgpt_waitForReadyAndSend(
  expectedText,
  timeoutMs,
@@ -2157,6 +2186,8 @@ function chatgpt_waitForReadyAndSend(
  let stableSince = 0;
  let stableMutationVersion = -1;
  let stableTimer = null;
+ let pollTimer = null;
+ let stableExactPayload = null;
  const diagnosticState = {
  payloadChanged: false,
  mutationSeen: false,
@@ -2187,6 +2218,11 @@ function chatgpt_waitForReadyAndSend(
 
  if (stableTimer) {
  clearTimeout(stableTimer);
+ }
+
+ if (pollTimer !== null) {
+ clearInterval(pollTimer);
+ pollTimer = null;
  }
 
  if (tracker.observer) {
@@ -2296,10 +2332,30 @@ function chatgpt_waitForReadyAndSend(
  return;
  }
 
+ if (
+ requireExactText === true &&
+ expectedConversationUrl &&
+ normalizeAutoReturnConversationUrl(location.href) !==
+ expectedConversationUrl
+ ) {
+ finish({
+ ok: false,
+ sent: false,
+ phase: 'gpt_target_failed',
+ error: '자동전송 도중 원본 ChatGPT 대화가 변경됨'
+ });
+ return;
+ }
+
  const input =
  chatgpt_getInputEl();
 
  if (!input) {
+ if (requireExactText === true) {
+ stableSince = 0;
+ stableMutationVersion = -1;
+ stableExactPayload = null;
+ }
  return;
  }
 
@@ -2355,14 +2411,29 @@ function chatgpt_waitForReadyAndSend(
  diagnosticState.busy =
  attachmentState.busy;
 
+ const exactPayloadMode =
+ requireExactText === true
+ ? chatgpt_getAutoReturnPayloadMode(
+ currentText,
+ expectedText,
+ attachmentState,
+ initialAttachmentCount
+ )
+ : '';
+
  const ready =
  payloadChanged &&
  sendButtonReady &&
- !attachmentState.busy;
+ !attachmentState.busy &&
+ (
+ requireExactText !== true ||
+ exactPayloadMode !== ''
+ );
 
  if (!ready) {
  stableSince = 0;
  stableMutationVersion = -1;
+ stableExactPayload = null;
 
  if (stableTimer) {
  clearTimeout(stableTimer);
@@ -2375,12 +2446,33 @@ function chatgpt_waitForReadyAndSend(
  const mutationVersion =
  Number(tracker.mutationVersion || 0);
 
+ const exactPayloadChanged =
+ requireExactText === true &&
+ (
+ !stableExactPayload ||
+ stableExactPayload.input !== input ||
+ stableExactPayload.button !== button ||
+ stableExactPayload.mode !== exactPayloadMode ||
+ stableExactPayload.count !== attachmentState.count
+ );
+
  if (
  stableSince === 0 ||
- stableMutationVersion !== mutationVersion
+ stableMutationVersion !== mutationVersion ||
+ exactPayloadChanged
  ) {
  stableSince = Date.now();
  stableMutationVersion = mutationVersion;
+
+ if (requireExactText === true) {
+ stableExactPayload = {
+ input: input,
+ button: button,
+ mode: exactPayloadMode,
+ count: attachmentState.count
+ };
+ }
+
  scheduleStableCheck(500);
  return;
  }
@@ -2395,6 +2487,19 @@ function chatgpt_waitForReadyAndSend(
 
  const latestInput =
  chatgpt_getInputEl();
+
+ if (
+ requireExactText === true &&
+ (
+ !latestInput ||
+ latestInput !== input
+ )
+ ) {
+ stableSince = 0;
+ stableMutationVersion = -1;
+ stableExactPayload = null;
+ return;
+ }
 
  const latestComposerRoot =
  chatgpt_getComposerForm(
@@ -2425,31 +2530,23 @@ function chatgpt_waitForReadyAndSend(
  getContentEditablePlainText(latestInput)
  );
 
- const newAttachmentDetected =
- latestAttachmentState.count >
- initialAttachmentCount;
+ const latestMode =
+ chatgpt_getAutoReturnPayloadMode(
+ latestText,
+ expectedText,
+ latestAttachmentState,
+ initialAttachmentCount
+ );
 
- if (newAttachmentDetected) {
- // 긴 붙여넣기가 파일로 변환된 경우
- // 기존 자동회신 경로에서 생성된 신규 첨부만 인정한다.
- // 첨부와 입력 텍스트가 함께 있으면 중단한다.
- if (latestText !== '') {
- finish({
- ok: false,
- sent: false,
- phase: 'gpt_input_failed',
- error: '자동회신 첨부파일과 입력 텍스트가 동시에 존재함'
- });
- return;
- }
- } else if (latestText !== expectedText) {
- // 일반 텍스트는 기존 원문 일치 검증 유지
- finish({
- ok: false,
- sent: false,
- phase: 'gpt_input_failed',
- error: '자동회신 입력 원문 불일치'
- });
+ if (
+ !latestMode ||
+ latestMode !== exactPayloadMode ||
+ latestButton !== button ||
+ latestAttachmentState.count !== attachmentState.count
+ ) {
+ stableSince = 0;
+ stableMutationVersion = -1;
+ stableExactPayload = null;
  return;
  }
  }
@@ -2570,14 +2667,34 @@ function chatgpt_waitForReadyAndSend(
  diagnosticState
  );
 
+ const exactDiagnostic =
+ requireExactText === true
+ ? '\nattachmentCount=' +
+ timeoutAttachmentState.count +
+ '\nexactPayload=' +
+ (
+ chatgpt_getAutoReturnPayloadMode(
+ timeoutText,
+ expectedText,
+ timeoutAttachmentState,
+ initialAttachmentCount
+ ) || 'not_ready'
+ )
+ : '';
+
  finish({
  ok: false,
  error:
  chatgpt_formatSendDiagnostics(
  diag
- )
+ ) +
+ exactDiagnostic
  });
  }, timeoutMs);
+
+ if (requireExactText === true) {
+ pollTimer = setInterval(requestCheck, 250);
+ }
 
  requestCheck();
  });
