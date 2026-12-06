@@ -2485,6 +2485,134 @@ async function ctbReadStrictDomFallback(
   }
 }
 
+function ctbCanRetryStrictNativeCopy(error) {
+  const nativeCodes = new Set([
+    'CODE_BLOCK_NOT_FOUND',
+    'COPY_BUTTON_NOT_FOUND',
+    'CODE_COPY_TARGET_NOT_STABLE',
+    'COPY_TIMEOUT',
+    'COPY_TEXT_EMPTY'
+  ]);
+
+  const clipboardCodes = new Set([
+    'CLIPBOARD_READ_TIMEOUT',
+    'CLIPBOARD_EMPTY'
+  ]);
+
+  return (
+    nativeCodes.has(error?.ctbNativeCopy?.errorCode) ||
+    clipboardCodes.has(error?.ctbClipboardCode)
+  );
+}
+
+async function ctbReadStrictRetrySource(
+  sourceAiTab,
+  expectedText
+) {
+  const expectedUrl =
+    normalizeTabSourceUrl(sourceAiTab?.url);
+
+  if (
+    !expectedUrl ||
+    !ctbChainValidateRunText(expectedText)
+  ) {
+    return false;
+  }
+
+  try {
+    const before =
+      await chrome.tabs.get(sourceAiTab.id);
+
+    if (
+      getAiSourceSite(before?.url) !== 'chatgpt' ||
+      normalizeTabSourceUrl(before.url) !== expectedUrl
+    ) {
+      return false;
+    }
+
+    const response =
+      await chrome.tabs.sendMessage(
+        sourceAiTab.id,
+        {
+          action: 'getResponse',
+          strictRun: true
+        }
+      );
+
+    const after =
+      await chrome.tabs.get(sourceAiTab.id);
+
+    return (
+      getAiSourceSite(after?.url) === 'chatgpt' &&
+      normalizeTabSourceUrl(after.url) === expectedUrl &&
+      response?.sourceSite === 'chatgpt' &&
+      normalizeTabSourceUrl(response.sourceUrl) === expectedUrl &&
+      response.strictRunValid === true &&
+      ctbChainNormalizeRunText(response.text) === expectedText
+    );
+  } catch (error) {
+    return false;
+  }
+}
+
+async function ctbRetryStrictNativeCopy(
+  sourceAiTab,
+  expectedText,
+  copyTrigger,
+  timing,
+  error
+) {
+  if (!ctbCanRetryStrictNativeCopy(error)) {
+    return '';
+  }
+
+  await new Promise(resolve => setTimeout(resolve, 500));
+
+  if (
+    !await ctbReadStrictRetrySource(
+      sourceAiTab,
+      expectedText
+    )
+  ) {
+    return '';
+  }
+
+  try {
+    // 전송이 아닌 원문 복사만 추가 1회 수행한다.
+    const copied =
+      await ctbCaptureChatgptCodeWithFallback(
+        sourceAiTab,
+        copyTrigger,
+        timing
+      );
+
+    if (
+      !ctbChainValidateRunText(copied) ||
+      ctbChainNormalizeRunText(copied) !== expectedText
+    ) {
+      return '';
+    }
+
+    if (
+      !await ctbReadStrictRetrySource(
+        sourceAiTab,
+        expectedText
+      )
+    ) {
+      return '';
+    }
+
+    console.info('[CTB strict copy retry]', {
+      verified: true,
+      length: copied.length
+    });
+
+    return copied;
+  } catch (error) {
+    return '';
+  }
+}
+
 // AI → Telegram
 async function handleAiToTelegram(
   senderTabId,
@@ -2631,7 +2759,7 @@ async function handleAiToTelegram(
           )
       };
     } catch (e) {
-      const verifiedFallback =
+      let verifiedFallback =
         strictRun === true
           ? await ctbReadStrictDomFallback(
               sourceAiTab,
@@ -2640,6 +2768,20 @@ async function handleAiToTelegram(
               e
             )
           : '';
+
+      if (
+        !verifiedFallback &&
+        strictRun === true
+      ) {
+        verifiedFallback =
+          await ctbRetryStrictNativeCopy(
+            sourceAiTab,
+            strictExpectedText,
+            copyTrigger,
+            transferTiming,
+            e
+          );
+      }
 
       if (!verifiedFallback) {
         logTransferTiming('failure');

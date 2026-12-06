@@ -6,7 +6,7 @@ window.__AI_TELEGRAM_BRIDGE_CONTENT_LOADED__ = true;
 
 // content.js v5.0
 // Claude, ChatGPT, Gemini, Telegram 범용 지원
-const CTB_RUNTIME_BUILD = '067-2-test';
+const CTB_RUNTIME_BUILD = '068-1-test';
 
 console.log(
   '[CTB] content runtime ' +
@@ -1302,6 +1302,26 @@ function ctbGptPostedInlineMatches(entry, expectedText) {
     return chatgpt_normalizeComposerText(text) ===
       expectedText;
   });
+}
+
+async function ctbWaitForPrePasteTarget(
+  readTarget,
+  isAllowed
+) {
+  // 최초 1회 + 400ms 간격 추가 3회.
+  for (let attempt = 0; attempt < 4; attempt++) {
+    if (!isAllowed()) return null;
+
+    const target = readTarget();
+
+    if (target) return target;
+
+    if (attempt < 3) {
+      await sleep(400);
+    }
+  }
+
+  return null;
 }
 
 async function ctbConfirmGptAutoReturnSend(
@@ -7622,21 +7642,51 @@ async function telegram_sendWholeTextOnce(
       };
     }
 
-    const transferContext =
-      telegram_createTransferContext();
+    const initialChatKey =
+      telegram_getCurrentChatKey();
 
-    if (!transferContext) {
+    const transferContext =
+      autoSend === true && location.hash
+        ? await ctbWaitForPrePasteTarget(
+            telegram_createTransferContext,
+            function() {
+              return (
+                !!location.hash &&
+                telegram_getCurrentChatKey() === initialChatKey
+              );
+            }
+          )
+        : telegram_createTransferContext();
+
+    if (
+      !transferContext ||
+      !telegram_isTransferChatCurrent(transferContext)
+    ) {
       return {
         ok: false,
-        error:
-          'Telegram 입력창을 찾을 수 없어요.'
+        sent: false,
+        sendAttempted: false,
+        error: 'Telegram 입력창을 찾지 못했거나 채팅이 변경되었습니다.'
       };
     }
 
     let input =
-      telegram_refreshTransferContext(
-        transferContext
-      );
+      autoSend === true
+        ? await ctbWaitForPrePasteTarget(
+            function() {
+              return telegram_refreshTransferContext(
+                transferContext
+              );
+            },
+            function() {
+              return telegram_isTransferChatCurrent(
+                transferContext
+              );
+            }
+          )
+        : telegram_refreshTransferContext(
+            transferContext
+          );
 
     if (!input) {
       return {
@@ -7658,6 +7708,15 @@ async function telegram_sendWholeTextOnce(
         ok: false,
         error:
           'Telegram 입력창에 기존 내용이 있어 전송하지 않았습니다.'
+      };
+    }
+
+    if (!telegram_isTransferChatCurrent(transferContext)) {
+      return {
+        ok: false,
+        sent: false,
+        sendAttempted: false,
+        error: '붙여넣기 전 Telegram 채팅이 변경되었습니다.'
       };
     }
 
@@ -11675,13 +11734,38 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         };
       }
 
-      const input = chatgpt_getInputEl();
+      const input =
+        await ctbWaitForPrePasteTarget(
+          chatgpt_getInputEl,
+          function() {
+            return (
+              SITE === 'chatgpt' &&
+              normalizeAutoReturnConversationUrl(location.href) ===
+                msg.conversationUrl &&
+              !chatgpt_pasteInput.__busy &&
+              !chatgpt_isStreaming()
+            );
+          }
+        );
 
       if (!input) {
         return {
           ok: false,
           phase: 'gpt_input_failed',
           error: 'ChatGPT 입력창 없음'
+        };
+      }
+
+      if (
+        normalizeAutoReturnConversationUrl(location.href) !==
+          msg.conversationUrl ||
+        chatgpt_pasteInput.__busy
+      ) {
+        return {
+          ok: false,
+          sent: false,
+          phase: 'gpt_target_failed',
+          error: 'GPT 전송 준비 상태가 변경되었습니다.'
         };
       }
 
