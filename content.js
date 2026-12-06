@@ -6,7 +6,7 @@ window.__AI_TELEGRAM_BRIDGE_CONTENT_LOADED__ = true;
 
 // content.js v5.0
 // Claude, ChatGPT, Gemini, Telegram 범용 지원
-const CTB_RUNTIME_BUILD = '066-1-test';
+const CTB_RUNTIME_BUILD = '067-2-test';
 
 console.log(
   '[CTB] content runtime ' +
@@ -1190,6 +1190,178 @@ function ctbChainCountUserMessages() {
   });
 
   return turns.size;
+}
+
+function ctbGetGptUserTurnSnapshot() {
+  const nodes = Array.from(
+    document.querySelectorAll(
+      '[data-turn="user"],' +
+      '[data-message-author-role="user"]'
+    )
+  ).filter(node => node.isConnected);
+
+  const turns = new Map();
+
+  for (const node of nodes) {
+    const turn =
+      node.closest('[data-turn-key]') ||
+      node.closest('[data-testid^="conversation-turn-"]') ||
+      node.closest('article') ||
+      node;
+
+    const message =
+      node.matches('[data-message-author-role="user"]')
+        ? node
+        : node.querySelector(
+            '[data-message-author-role="user"]'
+          );
+
+    const previous = turns.get(turn);
+
+    const key =
+      message?.getAttribute('data-message-id') ||
+      turn.getAttribute('data-turn-key') ||
+      previous?.key ||
+      '';
+
+    turns.set(turn, {
+      turn: turn,
+      message: message || previous?.message || node,
+      key: key
+    });
+  }
+
+  const entries = Array.from(turns.values());
+
+  return {
+    entries: entries,
+    last: entries[entries.length - 1] || null
+  };
+}
+
+function ctbFindNewGptUserTurn(baseline, current) {
+  if (!baseline || !current?.last) {
+    return null;
+  }
+
+  const sameTurn = function(a, b) {
+    return (
+      a.turn === b.turn ||
+      (!!a.key && !!b.key && a.key === b.key)
+    );
+  };
+
+  const last = current.last;
+
+  if (
+    baseline.entries.some(entry => sameTurn(entry, last))
+  ) {
+    return null;
+  }
+
+  if (!baseline.last) {
+    return current.entries.length === 1
+      ? last
+      : null;
+  }
+
+  const previousIndex = current.entries.findIndex(
+    entry => sameTurn(entry, baseline.last)
+  );
+
+  // 이전 최신 사용자 메시지보다 뒤에 나타난
+  // 새 사용자 메시지만 전송 증거로 인정한다.
+  if (
+    previousIndex < 0 ||
+    previousIndex !== current.entries.length - 2
+  ) {
+    return null;
+  }
+
+  return last;
+}
+
+function ctbGptPostedInlineMatches(entry, expectedText) {
+  const message = entry?.message;
+
+  if (!message?.isConnected) return false;
+
+  const body =
+    message.querySelector(
+      '[data-markdown-text-style="user-message"]'
+    ) ||
+    message.querySelector('.whitespace-pre-wrap') ||
+    message;
+
+  const candidates = [
+    body.innerText || '',
+    body.textContent || ''
+  ];
+
+  return candidates.some(function(text) {
+    return chatgpt_normalizeComposerText(text) ===
+      expectedText;
+  });
+}
+
+async function ctbConfirmGptAutoReturnSend(
+  baseline,
+  expectedText,
+  conversationUrl,
+  transferMode
+) {
+  const deadline = Date.now() + 15000;
+
+  while (Date.now() < deadline) {
+    if (
+      normalizeAutoReturnConversationUrl(location.href) !==
+        conversationUrl
+    ) {
+      return false;
+    }
+
+    const input = chatgpt_getInputEl();
+
+    if (input) {
+      const attachment =
+        chatgpt_getAttachmentState(input);
+
+      const empty =
+        chatgpt_normalizeComposerText(
+          getContentEditablePlainText(input)
+        ) === '' &&
+        attachment.count === 0 &&
+        !attachment.busy;
+
+      const current = ctbGetGptUserTurnSnapshot();
+
+      const posted = ctbFindNewGptUserTurn(
+        baseline,
+        current
+      );
+
+      if (
+        empty &&
+        posted &&
+        (
+          transferMode === 'attachment' ||
+          (
+            transferMode === 'inline' &&
+            ctbGptPostedInlineMatches(
+              posted,
+              expectedText
+            )
+          )
+        )
+      ) {
+        return true;
+      }
+    }
+
+    await sleep(250);
+  }
+
+  return false;
 }
 
 function ctbChainStopWatcher() {
@@ -2631,7 +2803,19 @@ function chatgpt_waitForReadyAndSend(
  finished = true;
  cleanup();
 
+ try {
  latestButton.click();
+ } catch (error) {
+ resolve({
+ ok: false,
+ sent: false,
+ sendAttempted: true,
+ uncertain: true,
+ phase: 'gpt_send_unconfirmed',
+ error: 'GPT 전송 버튼 처리 결과 불명확 · 자동 재전송 차단'
+ });
+ return;
+ }
 
  resolve({
  ok: true,
@@ -2869,6 +3053,11 @@ async function chatgpt_pasteInput(
  }
  }
 
+ const confirmationBaseline =
+ autoReturnInput && autoSend
+ ? ctbGetGptUserTurnSnapshot()
+ : null;
+
  const pasted = autoReturnInput
  ? chatgpt_pasteAutoReturnOnce(
  input,
@@ -2899,14 +3088,54 @@ async function chatgpt_pasteInput(
  };
  }
 
- return await
- chatgpt_waitForReadyAndSend(
+ const result =
+ await chatgpt_waitForReadyAndSend(
  expectedText,
  autoReturnInput ? 45000 : 20000,
  changeTracker,
  expectedConversationUrl,
  autoReturnInput
  );
+
+ if (
+ autoReturnInput &&
+ result?.ok === true &&
+ result?.sent === true
+ ) {
+ let confirmed = false;
+
+ try {
+ confirmed =
+ await ctbConfirmGptAutoReturnSend(
+ confirmationBaseline,
+ expectedText,
+ expectedConversationUrl,
+ result.transferMode
+ );
+ } catch (error) {
+ confirmed = false;
+ }
+
+ if (!confirmed) {
+ return {
+ ok: false,
+ pasted: true,
+ sent: false,
+ sendAttempted: true,
+ uncertain: true,
+ phase: 'gpt_send_unconfirmed',
+ error: 'GPT 전송 버튼 클릭 후 신규 메시지를 확인하지 못했습니다. 자동 재전송 차단'
+ };
+ }
+
+ return {
+ ...result,
+ sendAttempted: true,
+ confirmation: 'new_user_message_observed'
+ };
+ }
+
+ return result;
  } finally {
  chatgpt_pasteInput.__busy =
  false;
@@ -4595,7 +4824,7 @@ function ctbReportProbeObserve(
         }
 
         ctbReportProbeShow(
-          '✅ GPT 전송 버튼 클릭 완료',
+          '✅ GPT 신규 메시지 확인 완료',
           'ok',
           probe
         );
@@ -7556,78 +7785,63 @@ async function telegram_sendWholeTextOnce(
       };
     }
 
-    button.click();
+    const outgoingBaseline =
+      telegram_captureOutgoingBaseline();
 
-    /*
-     * 반복 전송/재클릭 없음.
-     * Telegram composer가 완전히 비어 있는 상태가
-     * 700ms 유지되면 완료로 본다.
-     */
-    const sendDeadline =
-      Date.now() + 15000;
-
-    let emptySince = 0;
-
-    while (
-      Date.now() < sendDeadline
+    if (
+      !telegram_isTransferChatCurrent(transferContext) ||
+      !button.isConnected ||
+      button.disabled ||
+      button.getAttribute('aria-disabled') === 'true'
     ) {
-      if (
-        !telegram_isTransferChatCurrent(
-          transferContext
-        )
-      ) {
+      return {
+        ok: false,
+        sent: false,
+        sendAttempted: false,
+        error: 'Telegram 전송 직전 상태가 변경되었습니다.'
+      };
+    }
+
+    try {
+      button.click();
+
+      const completion =
+        await telegram_waitForSendCompletion(
+          transferContext,
+          source,
+          15000,
+          outgoingBaseline
+        );
+
+      if (completion?.ok === true) {
         return {
-          ok: false,
-          error:
-            '전송 중 Telegram 채팅이 변경되었습니다.'
+          ok: true,
+          pasted: true,
+          sent: true,
+          singlePaste: true,
+          singleSendClick: true,
+          sendAttempted: true,
+          confirmation: 'outgoing_message_observed'
         };
       }
 
-      input =
-        telegram_refreshTransferContext(
-          transferContext
-        );
-
-      if (!input) {
-        await sleep(100);
-        continue;
-      }
-
-      const current =
-        telegram_readComposerText(
-          input
-        );
-
-      if (!current) {
-        if (!emptySince) {
-          emptySince = Date.now();
-        }
-
-        if (
-          Date.now() -
-            emptySince >=
-          700
-        ) {
-          return {
-            ok: true,
-            pasted: true,
-            sent: true,
-            singlePaste: true,
-            singleSendClick: true
-          };
-        }
-      } else {
-        emptySince = 0;
-      }
-
-      await sleep(100);
+      return {
+        ok: false,
+        pasted: true,
+        sent: false,
+        sendAttempted: true,
+        uncertain: true,
+        error: 'Telegram 발신 메시지를 확인하지 못했습니다. 자동 재전송하지 않습니다.'
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        sent: false,
+        sendAttempted: true,
+        uncertain: true,
+        error: 'Telegram 전송 결과 불명확 · 자동 재전송 차단'
+      };
     }
-
-    return {
-      ok: false,
-      error:
-        'Telegram 전송 버튼은 한 번 눌렀지만 입력창이 비워지지 않았습니다. 자동 재전송하지 않았습니다.'
-    };
   } finally {
     telegram_sendWholeTextOnce.__busy =
       false;
@@ -11545,6 +11759,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       return {
         ok: result?.ok === true && result?.sent === true,
         sent: result?.sent === true,
+        sendAttempted: result?.sendAttempted === true,
+        uncertain: result?.uncertain === true,
         phase:
           result?.ok === true && result?.sent === true
             ? 'gpt_send_success'

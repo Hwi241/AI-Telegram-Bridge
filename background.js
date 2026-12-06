@@ -1504,6 +1504,141 @@ function ctbChainValidateRunText(value) {
     }).length === 1
   );
 }
+
+const CTB_RUN_DISPATCH_PREFIX =
+  'bridge_run_dispatch_v1_';
+
+const ctbActiveRunDispatches = new Set();
+
+let ctbRunDispatchTail = Promise.resolve();
+
+function ctbQueueRunDispatch(operation) {
+  const pending =
+    ctbRunDispatchTail.then(operation, operation);
+
+  ctbRunDispatchTail =
+    pending.catch(function() {});
+
+  return pending;
+}
+
+async function ctbGetRunDispatchKey(
+  conversationUrl,
+  text
+) {
+  const conversation =
+    ctbReturnConversationUrl(conversationUrl);
+
+  const normalized =
+    ctbChainNormalizeRunText(text);
+
+  if (
+    !conversation ||
+    !ctbChainValidateRunText(normalized)
+  ) {
+    return '';
+  }
+
+  const bytes = new TextEncoder().encode(
+    JSON.stringify([conversation, normalized])
+  );
+
+  const hash = await crypto.subtle.digest(
+    'SHA-256',
+    bytes
+  );
+
+  return CTB_RUN_DISPATCH_PREFIX +
+    Array.from(new Uint8Array(hash))
+      .map(value => value.toString(16).padStart(2, '0'))
+      .join('');
+}
+
+async function ctbClaimRunDispatch(
+  sourceAiTab,
+  text,
+  autoSend,
+  strictRun
+) {
+  const applicable =
+    autoSend === true &&
+    getAiSourceSite(sourceAiTab?.url) === 'chatgpt';
+
+  const key = applicable
+    ? await ctbGetRunDispatchKey(sourceAiTab.url, text)
+    : '';
+
+  if (!key) {
+    return strictRun === true
+      ? {
+          ok: false,
+          key: '',
+          error: '자동 실행 지침 식별 실패'
+        }
+      : {ok: true, key: ''};
+  }
+
+  return ctbQueueRunDispatch(async function() {
+    if (ctbActiveRunDispatches.has(key)) {
+      return {
+        ok: false,
+        key: '',
+        error: '동일 실행 지침 전송이 진행 중입니다.'
+      };
+    }
+
+    const stored =
+      await chrome.storage.local.get(key);
+
+    if (
+      strictRun === true &&
+      Object.prototype.hasOwnProperty.call(stored, key)
+    ) {
+      return {
+        ok: false,
+        key: '',
+        error: '이미 전송 시도한 실행 지침입니다. 자동 재전송을 차단했습니다.'
+      };
+    }
+
+    // 반드시 실제 전송 요청보다 먼저 영구 저장한다.
+    // 저장 실패 시 전송을 허용하지 않는다.
+    await chrome.storage.local.set({
+      [key]: {
+        version: 1,
+        attemptedAt: Date.now()
+      }
+    });
+
+    ctbActiveRunDispatches.add(key);
+
+    return {
+      ok: true,
+      key: key
+    };
+  });
+}
+
+function ctbReleaseRunDispatch(key) {
+  if (key) {
+    ctbActiveRunDispatches.delete(key);
+  }
+}
+
+async function ctbSendTelegramTransfer(
+  tabId,
+  message
+) {
+  if (message.autoSend === true) {
+    // 실제 전송 요청은 정확히 한 번만 호출.
+    // 응답 오류가 발생해도 재호출하지 않는다.
+    return chrome.tabs.sendMessage(tabId, message);
+  }
+
+  // 기존 수동 붙여넣기 전용 동작 유지.
+  return sendToTab(tabId, message);
+}
+
 const CTB_AUTO_RETURN_WATCH_ALARM =
   'ctb-auto-return-watch-061';
 const CTB_AUTO_RETURN_WATCH_STATUSES = new Set([
@@ -1962,7 +2097,14 @@ async function ctbHandleReturnReady(message, sender) {
       route.token,
       ['delivering'],
       {
-        status: sent ? 'awaiting_gpt' : 'delivery_failed',
+        status: sent
+          ? 'awaiting_gpt'
+          : (
+              result?.uncertain === true ||
+              result?.sendAttempted === true
+            )
+            ? 'ambiguous'
+            : 'delivery_failed',
         error: sent ? '' : (result?.error || 'ChatGPT 전송 미확인'),
         phase: sent
           ? 'waiting_gpt_response'
@@ -2642,14 +2784,50 @@ async function handleAiToTelegram(
         Number(chainContext?.chainCycle || 0) + 1
     };
 
-    await ctbWriteReturnRoute(returnRoute);
   }
 
   let telegramStartedAt = 0;
+  let dispatchKey = '';
 
   try {
+    if (autoSend === true) {
+      // 재주입이 필요한 경우 읽기 전용 요청에서 처리.
+      // 실제 전송 이전에만 연결을 확인한다.
+      const connection = await sendToTab(
+        tgTab.id,
+        {action: 'getTelegramRouteContext'}
+      );
+
+      if (!connection || typeof connection.chatKey !== 'string') {
+        return {
+          ok: false,
+          error: 'Telegram 전송 준비 상태를 확인하지 못했습니다.'
+        };
+      }
+    }
+
+    const claim = await ctbClaimRunDispatch(
+      sourceAiTab,
+      aiRes.text,
+      autoSend,
+      strictRun
+    );
+
+    if (!claim.ok) {
+      return {
+        ok: false,
+        error: claim.error
+      };
+    }
+
+    dispatchKey = claim.key;
+
+    if (returnRoute) {
+      await ctbWriteReturnRoute(returnRoute);
+    }
+
     telegramStartedAt = ctbTransferNow();
-    const result = await sendToTab(
+    const result = await ctbSendTelegramTransfer(
       tgTab.id,
       {
         action: 'sendToTelegram',
@@ -2708,6 +2886,8 @@ async function handleAiToTelegram(
     }
 
     throw error;
+  } finally {
+    ctbReleaseRunDispatch(dispatchKey);
   }
 }
 // Telegram → AI
