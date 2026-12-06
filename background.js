@@ -1463,11 +1463,14 @@ async function ctbCaptureChatgptCodeWithFallback(
     });
 
     if (failureCode) {
-      throw new Error(
+      const error = new Error(
         ctbClipboardFailureMessage(
           failureCode
         )
       );
+
+      error.ctbClipboardCode = failureCode;
+      throw error;
     }
 
     return String(after.text ?? '');
@@ -2240,6 +2243,106 @@ async function ctbHandleAutoChainNext(message, sender) {
 
 ctbSyncReturnWatchAlarm().catch(function() {});
 
+function ctbStrictDomFallbackAllowed(error) {
+  const nativeCodes = new Set([
+    'CODE_BLOCK_NOT_FOUND',
+    'COPY_BUTTON_NOT_FOUND',
+    'CODE_COPY_TARGET_NOT_STABLE',
+    'COPY_API_UNSUPPORTED',
+    'COPY_TEXT_EMPTY',
+    'COPY_TIMEOUT',
+    'COPY_TEXT_UNVERIFIED'
+  ]);
+
+  const clipboardCodes = new Set([
+    'CLIPBOARD_READ_DENIED',
+    'CLIPBOARD_READ_UNAVAILABLE',
+    'CLIPBOARD_READ_TIMEOUT',
+    'CLIPBOARD_READ_NO_RESULT',
+    'CLIPBOARD_READ_EXCEPTION',
+    'CLIPBOARD_EMPTY'
+  ]);
+
+  return (
+    nativeCodes.has(error?.ctbNativeCopy?.errorCode) ||
+    clipboardCodes.has(error?.ctbClipboardCode)
+  );
+}
+
+async function ctbReadStrictDomFallback(
+  sourceAiTab,
+  expectedText,
+  initialResponse,
+  error
+) {
+  if (
+    !ctbStrictDomFallbackAllowed(error) ||
+    !expectedText ||
+    initialResponse?.strictRunValid !== true
+  ) {
+    return '';
+  }
+
+  const initial = initialResponse.strictDomFallbackText;
+
+  if (
+    typeof initial !== 'string' ||
+    !ctbChainValidateRunText(initial) ||
+    ctbChainNormalizeRunText(initial) !== expectedText
+  ) {
+    return '';
+  }
+
+  try {
+    const expectedUrl =
+      normalizeTabSourceUrl(sourceAiTab.url);
+
+    const before =
+      await chrome.tabs.get(sourceAiTab.id);
+
+    if (
+      !expectedUrl ||
+      getAiSourceSite(before?.url) !== 'chatgpt' ||
+      normalizeTabSourceUrl(before.url) !== expectedUrl
+    ) {
+      return '';
+    }
+
+    // 자동 재주입이나 다른 탭 탐색 없이 원본 탭 재검증.
+    const fresh = await chrome.tabs.sendMessage(
+      sourceAiTab.id,
+      {
+        action: 'getResponse',
+        strictRun: true
+      }
+    );
+
+    const after =
+      await chrome.tabs.get(sourceAiTab.id);
+
+    if (
+      getAiSourceSite(after?.url) !== 'chatgpt' ||
+      normalizeTabSourceUrl(after.url) !== expectedUrl ||
+      fresh?.sourceSite !== 'chatgpt' ||
+      normalizeTabSourceUrl(fresh.sourceUrl) !== expectedUrl ||
+      fresh.strictRunValid !== true ||
+      ctbChainNormalizeRunText(fresh.text) !== expectedText ||
+      fresh.strictDomFallbackText !== initial
+    ) {
+      return '';
+    }
+
+    console.info('[CTB strict DOM fallback]', {
+      verified: true,
+      length: initial.length
+    });
+
+    return initial;
+  } catch (error) {
+    return '';
+  }
+}
+
 // AI → Telegram
 async function handleAiToTelegram(
   senderTabId,
@@ -2386,13 +2489,30 @@ async function handleAiToTelegram(
           )
       };
     } catch (e) {
-      logTransferTiming('failure');
+      const verifiedFallback =
+        strictRun === true
+          ? await ctbReadStrictDomFallback(
+              sourceAiTab,
+              strictExpectedText,
+              aiRes,
+              e
+            )
+          : '';
 
-      return {
-        ok: false,
-        error:
-          e?.message ||
-          'ChatGPT 코드박스 복사에 실패했습니다.'
+      if (!verifiedFallback) {
+        logTransferTiming('failure');
+
+        return {
+          ok: false,
+          error:
+            e?.message ||
+            'ChatGPT 코드박스 복사에 실패했습니다.'
+        };
+      }
+
+      aiRes = {
+        ...aiRes,
+        text: verifiedFallback
       };
     }
   }

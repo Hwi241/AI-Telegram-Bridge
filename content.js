@@ -6,7 +6,7 @@ window.__AI_TELEGRAM_BRIDGE_CONTENT_LOADED__ = true;
 
 // content.js v5.0
 // Claude, ChatGPT, Gemini, Telegram 범용 지원
-const CTB_RUNTIME_BUILD = '065-1-test';
+const CTB_RUNTIME_BUILD = '066-1-test';
 
 console.log(
   '[CTB] content runtime ' +
@@ -1321,6 +1321,70 @@ function ctbChainFindNewRunBox() {
 
   ctbChainTrace('H: 유효한 /run 발견');
   return { root, text };
+}
+
+function ctbGetStrictDomCopyText(next) {
+  const root = next?.root;
+
+  if (
+    !root?.isConnected ||
+    !root.matches(
+      'pre, [data-markdown-copy="code-block"]'
+    )
+  ) {
+    return '';
+  }
+
+  const virtualSelector =
+    '.cm-editor, .cm-scroller, .cm-content, .cm-line, ' +
+    '[contenteditable="true"], [role="textbox"]';
+
+  if (
+    root.matches(virtualSelector) ||
+    root.querySelector(virtualSelector) ||
+    root.closest(
+      '[hidden], [aria-hidden="true"], [inert]'
+    )
+  ) {
+    return '';
+  }
+
+  const nodes = Array.from(
+    root.querySelectorAll('pre > code')
+  );
+
+  if (nodes.length !== 1) {
+    return '';
+  }
+
+  const code = nodes[0];
+
+  if (
+    !code.isConnected ||
+    code.closest(
+      '[hidden], [aria-hidden="true"], [inert]'
+    ) ||
+    code.querySelector(
+      'br, pre, code, ' +
+      '[data-markdown-copy="exclude"]'
+    )
+  ) {
+    return '';
+  }
+
+  const raw = normalizeBridgeText(
+    code.textContent || ''
+  );
+
+  if (
+    !ctbChainIsRunInstruction(raw) ||
+    ctbChainNormalizeText(raw) !==
+      ctbChainNormalizeText(next.text)
+  ) {
+    return '';
+  }
+
+  return raw;
 }
 
 function ctbChainScrollLastTurn() {
@@ -11205,6 +11269,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       sendResponse({
         text: instruction,
         strictRunValid: !!instruction,
+        strictDomFallbackText:
+          instruction
+            ? ctbGetStrictDomCopyText(next)
+            : '',
         useNativeCodeCopy: !!instruction,
         error: instruction ? '' : 'strict_run_invalid',
         sourceSite: SITE,
