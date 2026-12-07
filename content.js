@@ -6,7 +6,7 @@ window.__AI_TELEGRAM_BRIDGE_CONTENT_LOADED__ = true;
 
 // content.js v5.0
 // Claude, ChatGPT, Gemini, Telegram 범용 지원
-const CTB_RUNTIME_BUILD = '072-1-test';
+const CTB_RUNTIME_BUILD = '073-13-test';
 
 console.log(
   '[CTB] content runtime ' +
@@ -1193,7 +1193,7 @@ function ctbChainCountUserMessages() {
   return turns.size;
 }
 
-function ctbGetGptUserTurnSnapshot() {
+function ctbGetGptUserTurnSnapshotLegacy() {
   const nodes = Array.from(
     document.querySelectorAll(
       '[data-turn="user"],' +
@@ -1240,49 +1240,133 @@ function ctbGetGptUserTurnSnapshot() {
   };
 }
 
-function ctbFindNewGptUserTurn(baseline, current) {
-  if (!baseline || !current?.last) {
-    return null;
-  }
+function ctbGetGptUserTurnSnapshot() {
+  const legacy = ctbGetGptUserTurnSnapshotLegacy();
 
-  const sameTurn = function(a, b) {
-    return (
-      a.turn === b.turn ||
-      (!!a.key && !!b.key && a.key === b.key)
-    );
-  };
+  const selector =
+    '[data-turn="user"],' +
+    '[data-message-author-role="user"],' +
+    '[data-chatgpt-search-unit-key$=":user"]';
 
-  const last = current.last;
-
-  if (
-    baseline.entries.some(entry => sameTurn(entry, last))
-  ) {
-    return null;
-  }
-
-  if (!baseline.last) {
-    return current.entries.length === 1
-      ? last
-      : null;
-  }
-
-  const previousIndex = current.entries.findIndex(
-    entry => sameTurn(entry, baseline.last)
+  const nodes = Array.from(
+    document.querySelectorAll(selector)
+  ).filter(node =>
+    node.isConnected &&
+    !node.closest('[hidden],[aria-hidden="true"],[inert]')
   );
 
-  // 이전 최신 사용자 메시지보다 뒤에 나타난
-  // 새 사용자 메시지만 전송 증거로 인정한다.
+  const entries = [];
+  const seen = new Set();
+
+  for (const node of nodes) {
+    const turn =
+      node.closest('section[data-turn="user"]') ||
+      node.closest('[data-turn-key]') ||
+      node.closest('[data-testid^="conversation-turn-"]') ||
+      node.closest('article') ||
+      node;
+
+    if (seen.has(turn)) continue;
+    seen.add(turn);
+
+    const message =
+      turn.querySelector('[data-message-author-role="user"]') ||
+      turn.querySelector('[data-chatgpt-search-unit-key$=":user"]') ||
+      node;
+
+    const old = legacy?.entries?.find(item =>
+      item.turn === turn ||
+      item.message === message
+    );
+
+    const ids = [
+      old?.key,
+      message.getAttribute('data-message-id'),
+      turn.getAttribute('data-message-id'),
+      turn.getAttribute('data-turn-key'),
+      message.getAttribute('data-chatgpt-search-unit-key'),
+      node.getAttribute('data-message-id'),
+      node.getAttribute('data-turn-key')
+    ].filter(value =>
+      typeof value === 'string' &&
+      value.length > 0 &&
+      value.length <= 256
+    );
+
+    const aliases = [...new Set(ids)];
+    const key = aliases[0] || '';
+
+    if (!key) continue;
+
+    entries.push({
+      ...old,
+      turn,
+      message,
+      key,
+      aliases
+    });
+  }
+
+  if (!entries.length) return legacy;
+
+  return {
+    ...legacy,
+    entries,
+    last:entries[entries.length-1]
+  };
+}
+
+function ctbGptSameUserTurn(a,b) {
+  if (!a || !b) return false;
+
   if (
-    previousIndex < 0 ||
-    previousIndex !== current.entries.length - 2
+    a.turn && b.turn &&
+    a.turn === b.turn
+  ) return true;
+
+  const keys = new Set(
+    [a.key,...(a.aliases || [])].filter(Boolean)
+  );
+
+  return [b.key,...(b.aliases || [])]
+    .filter(Boolean)
+    .some(key => keys.has(key));
+}
+
+function ctbFindNewGptUserTurn(before,after) {
+  const entries = after?.entries || [];
+  const latest = entries[entries.length-1];
+
+  if (!latest?.key) return null;
+
+  const previous = before?.last;
+
+  if (
+    (before?.entries || []).some(item =>
+      ctbGptSameUserTurn(item,latest)
+    )
   ) {
     return null;
   }
 
-  return last;
+  if (!previous) {
+    return entries.length === 1
+      ? latest : null;
+  }
+
+  if (
+    entries.length >= 2 &&
+    ctbGptSameUserTurn(
+      previous,entries[entries.length-2]
+    )
+  ) {
+    return latest;
+  }
+
+  return null;
 }
 
-function ctbGptPostedInlineMatches(entry, expectedText) {
+function ctbGptPostedInlineMatchesLegacy(entry, expectedText) {
   const message = entry?.message;
 
   if (!message?.isConnected) return false;
@@ -1303,6 +1387,56 @@ function ctbGptPostedInlineMatches(entry, expectedText) {
     return chatgpt_normalizeComposerText(text) ===
       expectedText;
   });
+}
+
+function ctbGptPostedInlineMatches(entry,expectedText) {
+  if (
+    ctbGptPostedInlineMatchesLegacy(
+      entry,expectedText
+    )
+  ) {
+    return true;
+  }
+
+  const root = entry?.message || entry?.turn;
+
+  if (!root?.isConnected) return false;
+
+  const expected =
+    chatgpt_normalizeComposerText(expectedText);
+
+  if (!expected) return false;
+
+  const bodies = Array.from(
+    root.querySelectorAll(
+      '.whitespace-pre-wrap,' +
+      '[data-testid="user-message"]'
+    )
+  ).filter(node =>
+    !node.closest('[hidden],[aria-hidden="true"],[inert]')
+  );
+
+  const outerBodies = bodies.filter(node =>
+    !bodies.some(other =>
+      other !== node && other.contains(node)
+    )
+  );
+
+  const candidate =
+    outerBodies.length === 1
+      ? outerBodies[0]
+      : outerBodies.length === 0
+        ? root : null;
+
+  if (!candidate) return false;
+
+  return [
+    candidate.innerText,
+    candidate.textContent
+  ].some(value =>
+    typeof value === 'string' &&
+    chatgpt_normalizeComposerText(value) === expected
+  );
 }
 
 async function ctbWaitForPrePasteTarget(
@@ -1332,7 +1466,12 @@ async function ctbConfirmGptAutoReturnSend(
   transferMode,
   onConfirmed
 ) {
-  const deadline = Date.now() + 15000;
+  const deadline = Date.now() + 30000;
+  let diagnosticCurrent = null;
+  let diagnosticPosted = null;
+  let diagnosticInput = null;
+  let diagnosticAttachment = null;
+  let diagnosticEmpty = false;
 
   while (Date.now() < deadline) {
     if (
@@ -1343,10 +1482,12 @@ async function ctbConfirmGptAutoReturnSend(
     }
 
     const input = chatgpt_getInputEl();
+    diagnosticInput = input;
 
     if (input) {
       const attachment =
         chatgpt_getAttachmentState(input);
+      diagnosticAttachment = attachment;
 
       const empty =
         chatgpt_normalizeComposerText(
@@ -1354,13 +1495,16 @@ async function ctbConfirmGptAutoReturnSend(
         ) === '' &&
         attachment.count === 0 &&
         !attachment.busy;
+      diagnosticEmpty = empty;
 
       const current = ctbGetGptUserTurnSnapshot();
+      diagnosticCurrent = current;
 
       const posted = ctbFindNewGptUserTurn(
         baseline,
         current
       );
+      diagnosticPosted = posted;
 
       if (
         empty &&
@@ -1386,6 +1530,25 @@ async function ctbConfirmGptAutoReturnSend(
 
     await sleep(250);
   }
+
+  console.info('[CTB GPT confirmation]', {
+    baselineUserCount:
+      Number(baseline?.entries?.length || 0),
+    currentUserCount:
+      Number(diagnosticCurrent?.entries?.length || 0),
+    latestUserKeyPresent:
+      !!diagnosticCurrent?.last?.key,
+    newUserRecognized: !!diagnosticPosted,
+    sameConversation:
+      normalizeAutoReturnConversationUrl(location.href) ===
+        conversationUrl,
+    inputPresent: !!diagnosticInput,
+    inputEmpty: diagnosticEmpty,
+    attachmentCount:
+      Number(diagnosticAttachment?.count || 0),
+    attachmentBusy:
+      diagnosticAttachment?.busy === true
+  });
 
   return false;
 }
@@ -1439,7 +1602,10 @@ function ctbRecoveryAllowsAssistant(
   if (
     !recoveryUserKey ||
     !user?.turn?.isConnected ||
-    user.key !== recoveryUserKey ||
+    ![
+      user.key,
+      ...(user.aliases || [])
+    ].includes(recoveryUserKey) ||
     !assistant?.isConnected
   ) {
     return false;
@@ -1459,7 +1625,54 @@ function ctbRecoveryAllowsAssistant(
   );
 }
 
+let ctbInitialFindTrace = '';
+
+function ctbReadLatestButtonRun() {
+  const context =
+    chatgpt_getLatestAssistantContext();
+
+  if (!context) return null;
+
+  const text = ctbChainGetInstruction(context);
+
+  if (!text) return null;
+
+  const candidates = chatgpt_getCodeBlockCandidates(
+    context.assistant,
+    context.turn
+  );
+
+  const node = candidates.slice().reverse().find(
+    item =>
+      ctbChainNormalizeText(
+        chatgpt_extractCodeText(item)
+      ) === text
+  );
+
+  if (!node) return null;
+
+  const root =
+    node.closest('[data-markdown-copy="code-block"]') ||
+    node.closest('[id="code-block-viewer"]') ||
+    node.closest('pre') ||
+    node;
+
+  return {root, text};
+}
+
 function ctbChainFindNewRunBox(initialUserKey = '') {
+  if (initialUserKey === 'auto-button-v1') {
+    return ctbReadLatestButtonRun();
+  }
+
+  const trace = (message) => {
+    if (initialUserKey) {
+      ctbInitialFindTrace = message;
+    } else {
+      ctbChainTrace(message);
+    }
+  };
+
   const selector =
     '[data-chatgpt-search-unit-key$=":assistant"],' +
     'section[data-turn="assistant"],' +
@@ -1473,7 +1686,7 @@ function ctbChainFindNewRunBox(initialUserKey = '') {
   const assistant = assistants[assistants.length - 1];
 
   if (!assistant) {
-    ctbChainTrace('B: GPT 답변 DOM 없음');
+    trace('B: GPT 답변 DOM 없음');
     return null;
   }
 
@@ -1485,6 +1698,7 @@ function ctbChainFindNewRunBox(initialUserKey = '') {
       assistant
     )
   ) {
+    trace('최신 사용자 메시지와 GPT 답변 연결 확인 실패');
     return null;
   }
 
@@ -1497,7 +1711,7 @@ function ctbChainFindNewRunBox(initialUserKey = '') {
         assistant
       )
     ) {
-      ctbChainTrace('복원 기준 메시지 이후 답변 대기');
+      trace('복원 기준 메시지 이후 답변 대기');
       return null;
     }
 
@@ -1509,7 +1723,7 @@ function ctbChainFindNewRunBox(initialUserKey = '') {
         baseline.contains(assistant) ||
         assistant.contains(baseline)
       ) {
-        ctbChainTrace('C: 기존 GPT 답변');
+        trace('C: 기존 GPT 답변');
         return null;
       }
 
@@ -1519,14 +1733,14 @@ function ctbChainFindNewRunBox(initialUserKey = '') {
           Node.DOCUMENT_POSITION_FOLLOWING
         )
       ) {
-        ctbChainTrace('D: GPT 답변 순서 불일치');
+        trace('D: GPT 답변 순서 불일치');
         return null;
       }
     } else if (
       ctbChainNormalizeText(assistant.textContent || '') ===
       ctbChainWatcher.baselineText
     ) {
-      ctbChainTrace('E: 기존 답변 본문');
+      trace('E: 기존 답변 본문');
       return null;
     }
   }
@@ -1549,7 +1763,7 @@ function ctbChainFindNewRunBox(initialUserKey = '') {
   }
 
   if (roots.size !== 1) {
-    ctbChainTrace(
+    trace(
       'F: 최신 답변 코드박스 ' + roots.size + '개'
     );
     return null;
@@ -1564,7 +1778,7 @@ function ctbChainFindNewRunBox(initialUserKey = '') {
   if (!ctbChainIsRunInstruction(text)) {
     const lines = text.split('\n');
 
-    ctbChainTrace(
+    trace(
       'G: 실행 형식 불일치 · /run=' +
       (lines[0]?.trim() === '/run') +
       ' · 승인=' +
@@ -1573,7 +1787,7 @@ function ctbChainFindNewRunBox(initialUserKey = '') {
     return null;
   }
 
-  ctbChainTrace('H: 유효한 /run 발견');
+  trace('H: 유효한 /run 발견');
   return { root, text };
 }
 
@@ -4100,6 +4314,288 @@ function ctbRenderReportJobList() {
   });
 
   container.style.display = 'block';
+}
+
+function ctbPendingJobNumericId(entry) {
+  const match = String(entry?.key || '').match(
+    /^(?:in|out):data-(?:mid|message-id|msg-id|id):([1-9]\d*)$/
+  );
+
+  if (!match) return null;
+
+  const id = Number(match[1]);
+
+  return Number.isSafeInteger(id) &&
+    id === entry.order
+      ? id : null;
+}
+
+function ctbPendingJobStorageKey(token) {
+  return 'ctb_pending_job_v1_' + token;
+}
+
+function ctbPersistPendingJobAnchor(
+  probe,expectedText,baseline
+) {
+  if (
+    !probe?.routeToken ||
+    !probe.active ||
+    probe.jobConfirmed ||
+    probe.chatKey !== telegram_getCurrentChatKey() ||
+    !baseline?.lastKey
+  ) {
+    return false;
+  }
+
+  const entries = telegram_getOutgoingBubbleEntries();
+
+  const indexes = entries
+    .map((entry,index) =>
+      entry.key === baseline.lastKey ? index : -1
+    )
+    .filter(index => index >= 0);
+
+  if (indexes.length !== 1) return false;
+
+  const previous = entries[indexes[0]];
+  const newer = entries.slice(indexes[0]+1);
+
+  let lastId = ctbPendingJobNumericId(previous);
+
+  if (lastId === null || !newer.length) {
+    return false;
+  }
+
+  for (let i=0;i<newer.length;i++) {
+    const id = ctbPendingJobNumericId(newer[i]);
+
+    if (
+      id === null ||
+      id <= lastId ||
+      (i > 0 && id !== lastId+1)
+    ) {
+      return false;
+    }
+
+    lastId = id;
+  }
+
+  const expected =
+    telegram_getExactComposerText(expectedText);
+
+  if (!expected) return false;
+
+  const texts = newer.map(entry => entry.text);
+
+  const matches = [
+    texts.join(''),
+    texts.join('\n')
+  ].some(value =>
+    telegram_getExactComposerText(value) === expected
+  );
+
+  if (!matches) return false;
+
+  const last = newer[newer.length-1];
+
+  try {
+    sessionStorage.setItem(
+      ctbPendingJobStorageKey(probe.routeToken),
+      JSON.stringify({
+        version:1,
+        chatKey:probe.chatKey,
+        key:last.key,
+        order:last.order,
+        savedAt:Date.now()
+      })
+    );
+
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function ctbPendingJobAfterAnchor(entries,anchor) {
+  if (
+    !Array.isArray(entries) ||
+    !anchor ||
+    entries.length > 2000
+  ) {
+    return null;
+  }
+
+  const indexes = entries
+    .map((entry,index) =>
+      entry.key === anchor.key ? index : -1
+    )
+    .filter(index => index >= 0);
+
+  if (indexes.length !== 1) return null;
+
+  const boundary = entries[indexes[0]];
+
+  let previous = ctbPendingJobNumericId(boundary);
+
+  if (
+    previous === null ||
+    previous !== anchor.order ||
+    !boundary.key.startsWith('out:')
+  ) {
+    return null;
+  }
+
+  const range = entries.slice(indexes[0]+1);
+
+  if (range.length > 200) return null;
+
+  let job = null;
+  let length = 0;
+
+  for (const entry of range) {
+    const id = ctbPendingJobNumericId(entry);
+
+    if (
+      id === null ||
+      id !== previous+1 ||
+      !entry.key.startsWith('in:')
+    ) {
+      return null;
+    }
+
+    previous = id;
+
+    const text = String(entry.text || '');
+
+    length += text.length;
+
+    if (length > 250000) return null;
+
+    const lines = text.split('\n')
+      .map(line => line.trim());
+
+    for (const line of lines) {
+      const match = line.match(
+        /^Job:\s*(J\d{4,}-\d{6}-\d{2})$/
+      );
+
+      if (!match) continue;
+
+      if (job && job.jobId !== match[1]) {
+        return null;
+      }
+
+      if (!job) {
+        job = {
+          jobId:match[1],
+          key:entry.key,
+          order:entry.order
+        };
+      }
+    }
+
+    for (const line of lines) {
+      const signal = line.match(
+        /^CTB_REPORT_(?:BEGIN|READY)\s+(J\d{4,}-\d{6}-\d{2})\b/
+      );
+
+      if (
+        signal &&
+        (!job || signal[1] !== job.jobId)
+      ) {
+        return null;
+      }
+    }
+  }
+
+  return job;
+}
+
+const ctbPendingJobRecoveryRequests = new Set();
+
+function ctbRestorePendingTelegramJob(token) {
+  if (
+    SITE !== 'telegram' ||
+    typeof token !== 'string' ||
+    !token ||
+    ctbReportProbes.has(token) ||
+    ctbPendingJobRecoveryRequests.has(token) ||
+    Array.from(ctbReportProbes.values())
+      .some(probe => probe.active)
+  ) {
+    return false;
+  }
+
+  let anchor;
+
+  try {
+    anchor = JSON.parse(
+      sessionStorage.getItem(
+        ctbPendingJobStorageKey(token)
+      ) || 'null'
+    );
+  } catch {
+    return false;
+  }
+
+  const chatKey = telegram_getCurrentChatKey();
+
+  if (
+    anchor?.version !== 1 ||
+    !chatKey ||
+    anchor.chatKey !== chatKey ||
+    !Number.isFinite(anchor.savedAt) ||
+    Date.now()-anchor.savedAt < 0 ||
+    Date.now()-anchor.savedAt >= 43200000
+  ) {
+    return false;
+  }
+
+  const root = telegram_findMessageRoot();
+
+  if (!root) return false;
+
+  const entries = Array.from(
+    root.querySelectorAll('.bubble')
+  ).map(bubble =>
+    telegram_cacheBubbleDescriptor(
+      bubble,
+      telegram_cacheIsOutgoingBubble(bubble)
+        ? 'out' : 'in'
+    )
+  );
+
+  const job =
+    ctbPendingJobAfterAnchor(entries,anchor);
+
+  if (!job) return false;
+
+  ctbPendingJobRecoveryRequests.add(token);
+
+  chrome.runtime.sendMessage({
+    action:'ctbAutoReturnJob',
+    token,
+    jobId:job.jobId,
+    recoveryAnchor:{
+      chatKey,
+      key:job.key,
+      order:job.order
+    }
+  },function(result) {
+    const error = chrome.runtime.lastError;
+
+    ctbPendingJobRecoveryRequests.delete(token);
+
+    if (!error && result?.ok === true) {
+      try {
+        sessionStorage.removeItem(
+          ctbPendingJobStorageKey(token)
+        );
+      } catch {}
+    }
+  });
+
+  return true;
 }
 
 function ctbRegisterReportProbe(routeToken) {
@@ -8865,6 +9361,48 @@ function applyPreferredPanelPosition(panel) {
     clamped.top + 'px';
 }
 
+let ctbPanelPositionTabId = 0;
+let ctbPanelPositionTabPromise = null;
+
+const ctbPanelPositionRevision =
+  Object.create(null);
+
+function ctbScopedPanelPositionKey(tabId,storageKey) {
+  return 'ctb_gpt_saved_tab_' +
+    tabId + '_' + storageKey;
+}
+
+function ctbResolvePositionTabId() {
+  if (ctbPanelPositionTabId > 0) {
+    return Promise.resolve(ctbPanelPositionTabId);
+  }
+
+  if (ctbPanelPositionTabPromise) {
+    return ctbPanelPositionTabPromise;
+  }
+
+  ctbPanelPositionTabPromise =
+    chrome.runtime.sendMessage({
+      action:'getAiTabs'
+    })
+    .then(result => {
+      const id = Number(result?.senderTabId);
+
+      if (!Number.isInteger(id) || id <= 0) {
+        throw Error('GPT 탭 ID 확인 실패');
+      }
+
+      ctbPanelPositionTabId = id;
+
+      return id;
+    })
+    .finally(() => {
+      ctbPanelPositionTabPromise = null;
+    });
+
+  return ctbPanelPositionTabPromise;
+}
+
 function ctbPanelPositionSessionKey(
   storageKey
 ) {
@@ -8877,31 +9415,51 @@ function ctbPanelPersistentKey(storageKey) {
     : storageKey;
 }
 
-function ctbStorePanelPosition(
-  storageKey,
-  position
-) {
-  if (!storageKey || !position) return false;
-
-  if (SITE === 'chatgpt') {
-    try {
-      sessionStorage.setItem(
-        ctbPanelPositionSessionKey(storageKey),
-        JSON.stringify(position)
-      );
-    } catch (error) {
-      console.warn('[CTB] 탭 위치 저장 실패', error?.message || '');
-    }
+function ctbStorePanelPosition(storageKey,position) {
+  if (!storageKey || !position) {
+    return false;
   }
 
-  chrome.storage.local.set({
-    [ctbPanelPersistentKey(storageKey)]: position
-  }, function() {
-    const error = chrome.runtime.lastError;
-    if (error) {
-      console.warn('[CTB] 위치 영구 저장 실패', error.message);
-    }
-  });
+  if (SITE !== 'chatgpt') {
+    chrome.storage.local.set({
+      [storageKey]:position
+    });
+
+    return true;
+  }
+
+  const revision =
+    (ctbPanelPositionRevision[storageKey] || 0) + 1;
+
+  ctbPanelPositionRevision[storageKey] = revision;
+
+  try {
+    sessionStorage.setItem(
+      ctbPanelPositionSessionKey(storageKey),
+      JSON.stringify(position)
+    );
+  } catch {}
+
+  ctbResolvePositionTabId()
+    .then(tabId => {
+      if (
+        ctbPanelPositionRevision[storageKey] !== revision
+      ) {
+        return;
+      }
+
+      return chrome.storage.local.set({
+        [ctbScopedPanelPositionKey(
+          tabId,storageKey
+        )]:position
+      });
+    })
+    .catch(error => {
+      console.warn(
+        '[CTB] 탭별 패널 위치 저장 실패',
+        error?.message || ''
+      );
+    });
 
   return true;
 }
@@ -9052,6 +9610,57 @@ function applyStoredPanelPosition(
       panel
     );
   });
+}
+
+async function ctbRestoreScopedPanelPositions() {
+  if (SITE !== 'chatgpt') return;
+
+  const pairs = [
+    ['ctb-ai-panel','widgetPos_ai'],
+    ['ctb-tg-panel','widgetPos_tg']
+  ];
+
+  const tabId = await ctbResolvePositionTabId();
+
+  const keys = pairs.map(pair =>
+    ctbScopedPanelPositionKey(tabId,pair[1])
+  );
+
+  const data =
+    await chrome.storage.local.get(keys);
+
+  for (let i = 0; i < pairs.length; i++) {
+    const [panelId,storageKey] = pairs[i];
+
+    // 로딩 중 사용자가 이동한 위치를 덮지 않는다.
+    if (ctbPanelPositionRevision[storageKey]) {
+      continue;
+    }
+
+    const panel =
+      document.getElementById(panelId);
+
+    if (!panel) continue;
+
+    const position = data[keys[i]];
+
+    if (
+      position &&
+      Number.isFinite(Number(position.left)) &&
+      Number.isFinite(Number(position.top))
+    ) {
+      applyStoredPanelPosition(
+        panel,storageKey,position
+      );
+
+      try {
+        sessionStorage.setItem(
+          ctbPanelPositionSessionKey(storageKey),
+          JSON.stringify(position)
+        );
+      } catch {}
+    }
+  }
 }
 
 function normalizePanelUiState(state) {
@@ -11202,6 +11811,7 @@ function injectAIWidget() {
 
   function sendAiResponseToTelegram(options) {
     const opts = options || {};
+    const initialRun = opts.initialRun || null;
 
     const sourceAi =
       Object.prototype.hasOwnProperty.call(
@@ -11212,6 +11822,9 @@ function injectAIWidget() {
         : getSelectedAISource();
 
     if (!sourceAi) {
+      if (initialRun) {
+        initialAutoBusy = false;
+      }
       setStatus('❌ 선택한 AI 탭을 찾을 수 없습니다.', 'err');
       return;
     }
@@ -11255,7 +11868,10 @@ function injectAIWidget() {
 
     chrome.runtime.sendMessage(
       {
-        action: 'aiToTelegram',
+        action: initialRun
+          ? 'ctbInitialAutoRun'
+          : 'aiToTelegram',
+        ...(initialRun || {}),
         autoSend: autoSend,
         autoReturn:
           SITE === 'chatgpt' &&
@@ -11272,6 +11888,26 @@ function injectAIWidget() {
 
         const runtimeError =
           chrome.runtime.lastError;
+
+        if (initialRun) {
+          initialAutoBusy = false;
+
+          if (runtimeError || res?.ok !== true) {
+            const message =
+              '❌ 자동전송 실패 · ' +
+              String(
+                runtimeError?.message ||
+                res?.error ||
+                '응답 불명확'
+              );
+
+            ctbInitialAutoLastFailure = {message};
+            ctbInitialAutoDiagnostic = message;
+          } else {
+            ctbInitialAutoDiagnostic = '자동전송 완료';
+            ctbInitialAutoLastFailure = null;
+          }
+        }
 
         if (queued) {
           telegramSendQueueSending = false;
@@ -11377,6 +12013,22 @@ function injectAIWidget() {
   btn1.addEventListener(
     'click',
     function() {
+      if (ctbInitialButtonRequest) {
+        const request = ctbInitialButtonRequest;
+
+        ctbInitialButtonRequest = null;
+
+        sendAiResponseToTelegram({
+          sourceAi: getSelectedAISource(),
+          autoSend: true,
+          autoReturn: true,
+          queued: false,
+          initialRun: request
+        });
+
+        return;
+      }
+
       if (telegramSendQueued) {
         cancelTelegramSendQueue(
           '예약 취소됨'
@@ -11682,6 +12334,51 @@ function injectAIWidget() {
   let initialAutoConfigRevision = 0;
   let initialAutoBusy = false;
   let initialAutoCandidate = null;
+  let ctbInitialAutoDiagnostic = '';
+  let ctbInitialAutoLastFailure = null;
+  let ctbInitialButtonRequest = null;
+  let ctbInitialAppliedEpoch = '';
+
+  function ctbInitialButtonSnapshot() {
+    const context =
+      chatgpt_getLatestAssistantContext();
+
+    const key =
+      context?.turn?.getAttribute('data-turn-key') ||
+      context?.message?.getAttribute('data-message-id') ||
+      context?.assistant?.getAttribute('data-message-id') ||
+      context?.turn?.getAttribute('data-message-id') ||
+      '';
+
+    const run = ctbReadLatestButtonRun();
+
+    return {
+      key,
+      run,
+      signature: run
+        ? run.text.length + ':' +
+          telegram_cacheHashText(run.text)
+        : ''
+    };
+  }
+
+  function ctbInitialButtonIsNew(state, latest) {
+    if (
+      !latest.run ||
+      latest.signature === state.signature
+    ) {
+      return false;
+    }
+
+    return (
+      state.sawStreaming === true ||
+      !!(
+        state.key &&
+        latest.key &&
+        state.key !== latest.key
+      )
+    );
+  }
 
   if (SITE === 'chatgpt') {
     const revision = initialAutoConfigRevision;
@@ -11722,155 +12419,165 @@ function injectAIWidget() {
 
     if (
       SITE !== 'chatgpt' ||
-      config?.enabled !== true ||
-      config.tabId !== ctbPanelSenderTabId ||
-      !ctbGptTabSettingsReady ||
-      !config.epoch ||
-      initialAutoBusy
+      config?.enabled !== true
     ) {
+      ctbInitialAppliedEpoch = '';
       initialAutoCandidate = null;
+      ctbInitialAutoDiagnostic = '';
       return;
     }
+
+    if (
+      !config.epoch ||
+      !ctbGptTabSettingsReady ||
+      ctbPanelSenderTabId <= 0
+    ) {
+      ctbInitialAutoDiagnostic = '설정 확인 중';
+      return;
+    }
+
+    if (ctbInitialAppliedEpoch !== config.epoch) {
+      autoCheck.checked = true;
+      autoReturnCheck.checked = true;
+      ctbSaveGptTabSettings();
+
+      ctbInitialAppliedEpoch = config.epoch;
+      ctbInitialAutoLastFailure = null;
+    }
+
+    if (initialAutoBusy) return;
 
     const url =
       normalizeAutoReturnConversationUrl(location.href);
 
     if (
+      !chatgpt_getInputEl() ||
       !/(?:^|\/)c\/[a-zA-Z0-9-]+\/?$/
-        .test(location.pathname) ||
-      !chatgpt_getInputEl()
-    ) {
-      initialAutoCandidate = null;
-      return;
-    }
+        .test(location.pathname)
+    ) return;
 
-    const snapshot = ctbGetGptUserTurnSnapshot();
-    const previous = ctbReadInitialAutoCheckpoint();
+    const latest = ctbInitialButtonSnapshot();
+    let state = ctbReadInitialAutoCheckpoint();
 
-    const state = ctbInitialAutoAdvance(
-      previous,
-      config,
+    const baseline = () => ({
+      version: 2,
+      epoch: config.epoch,
       url,
-      snapshot,
-      streaming
-    );
-
-    if (!state) {
-      initialAutoCandidate = null;
-      return;
-    }
+      key: latest.key,
+      signature: latest.signature,
+      sawStreaming: !!streaming
+    });
 
     if (
-      previous !== state &&
-      !ctbSaveInitialAutoCheckpoint(state)
+      state?.version !== 2 ||
+      state.epoch !== config.epoch ||
+      state.url !== url
     ) {
+      ctbSaveInitialAutoCheckpoint(baseline());
       initialAutoCandidate = null;
+      ctbInitialAutoDiagnostic = '새 답변 대기 중';
       return;
     }
 
-    // 기존 연속 작업과 수동 예약 전송이 우선.
     if (
-      !autoCheck.checked ||
       ctbChainWatcher.active ||
       telegramSendQueued ||
       telegramSendQueueSending
     ) {
-      if (state.pending) {
+      ctbSaveInitialAutoCheckpoint(baseline());
+      initialAutoCandidate = null;
+      ctbInitialAutoDiagnostic = '기존 자동 왕복 진행 중';
+      return;
+    }
+
+    if (!autoCheck.checked || !autoReturnCheck.checked) {
+      ctbInitialAutoDiagnostic =
+        '⚠ 자동전송·자동회신 체크 필요';
+      initialAutoCandidate = null;
+      return;
+    }
+
+    if (streaming) {
+      if (!state.sawStreaming) {
         ctbSaveInitialAutoCheckpoint({
           ...state,
-          pending: false
+          sawStreaming: true
         });
       }
 
       initialAutoCandidate = null;
+      ctbInitialAutoDiagnostic = 'GPT 작성 중';
       return;
     }
 
     if (
-      !state.pending ||
-      streaming ||
+      !state.key &&
+      latest.key &&
+      !state.sawStreaming
+    ) {
+      ctbSaveInitialAutoCheckpoint(baseline());
+      return;
+    }
+
+    if (
+      btn1.disabled ||
       chatgpt_pasteInput.__busy ||
-      btn1.disabled
+      refreshRequestBusy
     ) {
       initialAutoCandidate = null;
       return;
     }
 
-    const next = ctbChainFindNewRunBox(
-      state.userKey
-    );
-
-    if (!next) {
+    if (!ctbInitialButtonIsNew(state, latest)) {
       initialAutoCandidate = null;
+      ctbInitialAutoDiagnostic =
+        ctbInitialAutoLastFailure?.message ||
+        '새 /run 대기 중';
       return;
     }
 
     if (
-      !initialAutoCandidate ||
-      initialAutoCandidate.root !== next.root ||
-      initialAutoCandidate.text !== next.text ||
+      initialAutoCandidate?.text !== latest.run.text ||
       initialAutoCandidate.url !== url ||
-      initialAutoCandidate.userKey !== state.userKey
+      initialAutoCandidate.epoch !== config.epoch
     ) {
       initialAutoCandidate = {
-        root: next.root,
-        text: next.text,
-        url: url,
-        userKey: state.userKey,
+        text: latest.run.text,
+        url,
+        epoch: config.epoch,
         since: Date.now()
       };
 
+      ctbInitialAutoDiagnostic = '/run 감지 완료';
       return;
     }
 
     if (
       Date.now() - initialAutoCandidate.since < 3000
-    ) {
+    ) return;
+
+    if (!ctbSaveInitialAutoCheckpoint({
+      ...baseline(),
+      sawStreaming: false
+    })) {
+      ctbInitialAutoDiagnostic = '감지 기준 저장 실패';
       return;
     }
 
+    initialAutoCandidate = null;
     initialAutoBusy = true;
+    ctbInitialAutoLastFailure = null;
 
-    try {
-      // 결과 유실 및 F5 후 재전송 방지를 위해
-      // 요청 발행 전에 현재 후보를 소비 처리한다.
-      if (!ctbSaveInitialAutoCheckpoint({
-        ...state,
-        pending: false
-      })) {
-        return;
-      }
+    ctbInitialButtonRequest = {
+      epoch: config.epoch,
+      conversationUrl: url,
+      userKey: 'auto-button-v1',
+      expectedText: latest.run.text
+    };
 
-      initialAutoCandidate = null;
+    ctbInitialAutoDiagnostic = 'Telegram 자동전송 중';
 
-      setStatus('⏳ 신규 실행 지침 자동전송 중');
-
-      const result = await chrome.runtime.sendMessage({
-        action: 'ctbInitialAutoRun',
-        epoch: config.epoch,
-        conversationUrl: url,
-        userKey: state.userKey,
-        expectedText: next.text
-      });
-
-      if (result?.ok === true) {
-        setStatus('✅ 신규 실행 지침 자동전송 완료', 'ok');
-        refreshAutoReturnRouteStatus();
-      } else {
-        setStatus(
-          '⚠️ 자동전송 확인 필요 · ' +
-          (result?.error || '전송 미확인'),
-          'err'
-        );
-      }
-    } catch {
-      setStatus(
-        '⚠️ 자동전송 응답 불명확 · 자동 재전송 차단',
-        'err'
-      );
-    } finally {
-      initialAutoBusy = false;
-    }
+    btn1.click();
   }
 
   let refreshConfig = null;
@@ -11897,7 +12604,7 @@ function injectAIWidget() {
       SITE === 'chatgpt' &&
       config?.enabled === true &&
       !!config.epoch &&
-      config.tabId === ctbPanelSenderTabId
+      ctbPanelSenderTabId > 0
     );
   }
 
@@ -12088,8 +12795,7 @@ function injectAIWidget() {
 
     const initialTarget =
       initialEnabled &&
-      ctbPanelSenderTabId > 0 &&
-      initialAutoConfig.tabId === ctbPanelSenderTabId;
+      ctbPanelSenderTabId > 0;
 
     const refreshEnabled =
       refreshConfig?.enabled === true;
@@ -12144,13 +12850,17 @@ function injectAIWidget() {
     const lines = [];
 
     lines.push(
-      initialTarget
-        ? '자동 감지 ON' +
-          (!autoCheck.checked ? ' · 자동전송 OFF' : '')
-        : initialEnabled
-          ? '자동 감지 · 다른 탭 지정'
-          : '자동 감지 OFF'
+      initialEnabled
+        ? '자동 감지 ON · 모든 GPT 탭'
+        : '자동 감지 OFF'
     );
+
+    if (
+      initialEnabled &&
+      ctbInitialAutoDiagnostic
+    ) {
+      lines.push(ctbInitialAutoDiagnostic);
+    }
 
     if (refreshTarget) {
       const minutes =
@@ -12187,7 +12897,7 @@ function injectAIWidget() {
     } else {
       lines.push(
         refreshEnabled
-          ? '자동 새로고침 · 다른 탭 지정'
+          ? '자동 새로고침 · 탭 확인 대기'
           : '자동 새로고침 OFF'
       );
     }
@@ -12214,7 +12924,11 @@ function injectAIWidget() {
     }
 
     el.style.display = 'block';
-    el.style.color = health.issue
+    el.style.color = (
+      health.issue ||
+      (initialEnabled && !autoCheck.checked) ||
+      (initialEnabled && ctbInitialAutoLastFailure)
+    )
       ? '#ef4444'
       : '#8888cc';
 
@@ -13130,6 +13844,13 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
     return true;
   }
+  if (msg.action === 'ctbRestorePendingTelegramJob') {
+    sendResponse({
+      ok: ctbRestorePendingTelegramJob(msg.token)
+    });
+
+    return true;
+  }
   if (msg.action === 'ctbAutoReturnWatch') {
     const probe = ctbReportProbes.get(msg.token);
 
@@ -13384,6 +14105,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       }
     }
 
+    const pendingJobBaseline = probeRequested
+      ? telegram_captureOutgoingBaseline()
+      : null;
+
     telegram_sendWholeTextOnce(
       msg.text,
       msg.autoSend
@@ -13395,6 +14120,18 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         );
         ctbReportProbes.delete(msg.ctbReturnToken);
         ctbRenderReportJobList();
+      }
+
+      if (
+        probeRequested &&
+        result?.ok === true &&
+        result?.sent === true
+      ) {
+        ctbPersistPendingJobAnchor(
+          ctbReportProbes.get(msg.ctbReturnToken),
+          msg.text,
+          pendingJobBaseline
+        );
       }
 
       sendResponse(result);
@@ -13576,7 +14313,10 @@ if (SITE === 'telegram' || SITE) {
               res?.[ctbPanelPersistentKey('widgetPos_ai')]
             );
 
-          if (aiPosition) {
+          if (
+            aiPosition &&
+            !ctbPanelPositionRevision.widgetPos_ai
+          ) {
             applyStoredPanelPosition(
               aiPanel,
               'widgetPos_ai',
@@ -13602,7 +14342,10 @@ if (SITE === 'telegram' || SITE) {
               res?.[ctbPanelPersistentKey('widgetPos_tg')]
             );
 
-          if (tgPosition) {
+          if (
+            tgPosition &&
+            !ctbPanelPositionRevision.widgetPos_tg
+          ) {
             applyStoredPanelPosition(
               tgPanel,
               'widgetPos_tg',
@@ -13622,6 +14365,16 @@ if (SITE === 'telegram' || SITE) {
           res?.widget_state ||
           'normal'
         );
+
+        if (SITE === 'chatgpt') {
+          ctbRestoreScopedPanelPositions()
+            .catch(function(error) {
+              console.warn(
+                '[CTB] 탭별 패널 위치 복원 실패',
+                error?.message || ''
+              );
+            });
+        }
       }
     );
   };

@@ -1981,6 +1981,40 @@ async function ctbHandleReturnWatchAlarm() {
         }
       );
 
+      if (
+        route.status === 'awaiting_job' &&
+        result?.ok !== true &&
+        result?.error === 'telegram_probe_not_armed'
+      ) {
+        const related = (await ctbReadReturnRoutes())
+          .filter(item =>
+            item.telegramTabId === route.telegramTabId &&
+            [
+              'sending',
+              'awaiting_job',
+              'awaiting_result',
+              'collecting_result',
+              'delivering'
+            ].includes(item.status)
+          );
+
+        if (
+          related.length === 1 &&
+          related[0].token === route.token
+        ) {
+          try {
+            await chrome.tabs.sendMessage(
+              tab.id,
+              {
+                action: 'ctbRestorePendingTelegramJob',
+                token: route.token
+              },
+              {frameId: 0}
+            );
+          } catch {}
+        }
+      }
+
       await ctbChangeReturnRoute(
         route.token,
         [route.status],
@@ -2792,7 +2826,6 @@ async function ctbHandleInitialAutoRun(message, sender) {
 
   if (
     config?.enabled !== true ||
-    config.tabId !== tab.id ||
     !config.epoch ||
     config.epoch !== message.epoch ||
     settings?.autoSend !== true
@@ -2987,7 +3020,6 @@ async function ctbHandleGptRefresh(message,sender) {
 
     if (
       config?.enabled !== true ||
-      config.tabId !== tabId ||
       config.epoch !== message.epoch
     ) {
       return {ok:false};
@@ -3434,7 +3466,6 @@ async function handleAiToTelegramImpl(
 
       if (
         active?.enabled !== true ||
-        active.tabId !== sourceAiTab.id ||
         active.epoch !== sourceRequest.initialEpoch ||
         !await ctbReadStrictRetrySource(
           sourceAiTab,
@@ -3905,14 +3936,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.action === 'ctbInitialAutoRun') {
-    ctbQueueReturnMutation(function() {
+    ctbRunAutoReturnWhenJobSlotReady(function() {
       return ctbHandleInitialAutoRun(msg, sender);
     })
       .then(sendResponse)
       .catch(function(error) {
         sendResponse({
           ok: false,
-          error: error?.message || '신규 자동전송 실패'
+          error: error?.message || '자동전송 요청 실패'
         });
       });
 

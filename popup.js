@@ -301,30 +301,25 @@ async function initCtbInitialAutoRun() {
   if (!toggle || !status) return;
 
   async function render() {
-    const data =
-      await chrome.storage.local.get(
-        CTB_INITIAL_AUTO_KEY
-      );
+    const data = await chrome.storage.local.get([
+      CTB_INITIAL_AUTO_KEY,
+      'bridge_gpt_saved_settings',
+      'bridge_autosend_ai'
+    ]);
 
-    const config = data[CTB_INITIAL_AUTO_KEY];
+    const config =
+      data[CTB_INITIAL_AUTO_KEY] || {};
 
-    toggle.checked = config?.enabled === true;
+    toggle.checked = config.enabled === true;
+    status.style.color = '#8888cc';
 
     if (!toggle.checked) {
-      status.textContent = 'OFF · 기존 수동 작업 유지';
+      status.textContent = 'OFF · 모든 GPT 탭';
       return;
     }
 
-    let target = null;
-
-    try {
-      target = await chrome.tabs.get(config.tabId);
-    } catch {}
-
     status.textContent =
-      target && ctbPopupIsGptConversation(target.url)
-        ? 'ON · 지정 GPT 탭 감시 중'
-        : 'ON · 대상 GPT 탭 재지정 필요';
+      'ON · 모든 GPT 탭 · 자동전송 및 자동회신 자동 체크';
   }
 
   try {
@@ -341,33 +336,12 @@ async function initCtbInitialAutoRun() {
     toggle.disabled = true;
 
     try {
-      if (!enabled) {
-        await chrome.storage.local.set({
-          [CTB_INITIAL_AUTO_KEY]: {enabled: false}
-        });
-      } else {
-        const tabs = await chrome.tabs.query({
-          active: true,
-          currentWindow: true
-        });
-
-        const tab = tabs[0];
-
-        if (
-          !Number.isInteger(tab?.id) ||
-          !ctbPopupIsGptConversation(tab.url)
-        ) {
-          throw Error('ChatGPT 대화 탭에서 활성화하세요.');
+      await chrome.storage.local.set({
+        [CTB_INITIAL_AUTO_KEY]: {
+          enabled,
+          epoch:crypto.randomUUID()
         }
-
-        await chrome.storage.local.set({
-          [CTB_INITIAL_AUTO_KEY]: {
-            enabled: true,
-            tabId: tab.id,
-            epoch: crypto.randomUUID()
-          }
-        });
-      }
+      });
 
       await render();
     } catch (error) {
@@ -375,6 +349,7 @@ async function initCtbInitialAutoRun() {
         await render();
       } catch {}
 
+      status.style.color = '#ef4444';
       status.textContent =
         error?.message || '설정 저장 실패';
     } finally {
@@ -440,19 +415,10 @@ async function initCtbGptRefresh() {
       ctbRefreshMinutes(config.minutes)
     );
 
-    let target = null;
-
-    if (toggle.checked) {
-      try {
-        target = await chrome.tabs.get(config.tabId);
-      } catch {}
-    }
-
-    status.textContent = !toggle.checked
-      ? 'OFF · 주기 저장됨'
-      : target && ctbPopupIsGptConversation(target.url)
-        ? 'ON · ' + minutes.value + '분마다 확인'
-        : 'ON · 대상 GPT 탭 재지정 필요';
+    status.textContent = toggle.checked
+      ? 'ON · 모든 GPT 탭 · ' +
+        minutes.value + '분마다 확인'
+      : 'OFF · 주기 저장됨';
   }
 
   async function save(changeToggle) {
@@ -480,23 +446,7 @@ async function initCtbGptRefresh() {
         epoch: crypto.randomUUID()
       };
 
-      if (changeToggle && next.enabled) {
-        const tabs = await chrome.tabs.query({
-          active: true,
-          currentWindow: true
-        });
-
-        const tab = tabs[0];
-
-        if (
-          !Number.isInteger(tab?.id) ||
-          !ctbPopupIsGptConversation(tab.url)
-        ) {
-          throw Error('ChatGPT 대화 탭에서 활성화하세요.');
-        }
-
-        next.tabId = tab.id;
-      }
+      delete next.tabId;
 
       await chrome.storage.local.set({
         [CTB_GPT_REFRESH_KEY]: next
