@@ -2592,7 +2592,9 @@ async function ctbReadStrictDomFallback(
       sourceAiTab.id,
       {
         action: 'getResponse',
-        strictRun: true
+        strictRun: true,
+        initialUserKey:
+          sourceAiTab.initialUserKey || ''
       }
     );
 
@@ -2672,7 +2674,9 @@ async function ctbReadStrictRetrySource(
         sourceAiTab.id,
         {
           action: 'getResponse',
-          strictRun: true
+          strictRun: true,
+          initialUserKey:
+            sourceAiTab.initialUserKey || ''
         }
       );
 
@@ -2750,6 +2754,97 @@ async function ctbRetryStrictNativeCopy(
   }
 }
 
+const CTB_INITIAL_AUTO_KEY_BG =
+  'bridge_initial_auto_run_v1';
+
+async function ctbHandleInitialAutoRun(message, sender) {
+  const tab = sender?.tab;
+  const url = ctbReturnConversationUrl(tab?.url);
+
+  if (
+    !Number.isInteger(tab?.id) ||
+    !url ||
+    url !== message.conversationUrl ||
+    typeof message.userKey !== 'string' ||
+    !message.userKey ||
+    message.userKey.length > 256 ||
+    !ctbChainValidateRunText(message.expectedText)
+  ) {
+    return {
+      ok: false,
+      error: '신규 실행 지침 출처 검증 실패'
+    };
+  }
+
+  const settingsKey =
+    'bridge_gpt_tab_settings_' + tab.id;
+
+  const stored = await chrome.storage.local.get([
+    CTB_INITIAL_AUTO_KEY_BG,
+    settingsKey
+  ]);
+
+  const config = stored[CTB_INITIAL_AUTO_KEY_BG];
+  const settings = stored[settingsKey];
+
+  if (
+    config?.enabled !== true ||
+    config.tabId !== tab.id ||
+    !config.epoch ||
+    config.epoch !== message.epoch ||
+    settings?.autoSend !== true
+  ) {
+    return {
+      ok: false,
+      error: '자동전송 설정이 변경되었습니다.'
+    };
+  }
+
+  const routes = await ctbReadReturnRoutes();
+
+  const conflict = routes.some(function(route) {
+    return (
+      (
+        route.sourceTabId === tab.id ||
+        route.sourceConversationUrl === url
+      ) &&
+      [
+        'sending',
+        'awaiting_job',
+        'awaiting_result',
+        'delivering',
+        'awaiting_gpt',
+        'chain_dispatching'
+      ].includes(route.status)
+    );
+  });
+
+  if (conflict) {
+    return {
+      ok: false,
+      error: '기존 자동회신 작업 진행 중'
+    };
+  }
+
+  return handleAiToTelegram(
+    tab.id,
+    true,
+    {
+      sourceAiTabId: tab.id,
+      sourceAiUrl: url,
+      sourceAiTitle: '',
+      initialUserKey: message.userKey,
+      initialExpectedText:
+        ctbChainNormalizeRunText(message.expectedText),
+      initialEpoch: config.epoch
+    },
+    settings.autoReturn === true,
+    'initial_auto',
+    true,
+    null
+  );
+}
+
 // AI → Telegram
 async function handleAiToTelegram(
   senderTabId,
@@ -2788,7 +2883,7 @@ async function handleAiToTelegram(
     });
   };
 
-  const sourceAiTab =
+  let sourceAiTab =
     await resolveAiSourceTab(
       sourceRequest,
       senderTabId
@@ -2807,6 +2902,25 @@ async function handleAiToTelegram(
       ok: false,
       error:
         'AI 원본 탭이 올바르지 않습니다.'
+    };
+  }
+
+  if (sourceRequest?.initialUserKey) {
+    if (
+      strictRun !== true ||
+      sourceAiTab.id !== senderTabId ||
+      ctbReturnConversationUrl(sourceAiTab.url) !==
+        sourceRequest.sourceAiUrl
+    ) {
+      return {
+        ok: false,
+        error: '자동 감지 원본 탭 변경'
+      };
+    }
+
+    sourceAiTab = {
+      ...sourceAiTab,
+      initialUserKey: sourceRequest.initialUserKey
     };
   }
 
@@ -2838,7 +2952,9 @@ async function handleAiToTelegram(
       sourceAiTab.id,
       {
         action: 'getResponse',
-        strictRun: strictRun === true
+        strictRun: strictRun === true,
+        initialUserKey:
+          sourceAiTab.initialUserKey || ''
       }
     );
 
@@ -2880,6 +2996,16 @@ async function handleAiToTelegram(
     strictRun === true
       ? ctbChainNormalizeRunText(aiRes.text)
       : '';
+
+  if (
+    sourceAiTab.initialUserKey &&
+    strictExpectedText !== sourceRequest.initialExpectedText
+  ) {
+    return {
+      ok: false,
+      error: '자동 감지 이후 실행 지침 변경'
+    };
+  }
 
   if (
     expectedSourceSite === 'chatgpt' &&
@@ -3081,6 +3207,31 @@ async function handleAiToTelegram(
         return {
           ok: false,
           error: 'Telegram 전송 준비 상태를 확인하지 못했습니다.'
+        };
+      }
+    }
+
+    if (sourceAiTab.initialUserKey) {
+      const currentConfig =
+        await chrome.storage.local.get(
+          CTB_INITIAL_AUTO_KEY_BG
+        );
+
+      const active =
+        currentConfig[CTB_INITIAL_AUTO_KEY_BG];
+
+      if (
+        active?.enabled !== true ||
+        active.tabId !== sourceAiTab.id ||
+        active.epoch !== sourceRequest.initialEpoch ||
+        !await ctbReadStrictRetrySource(
+          sourceAiTab,
+          strictExpectedText
+        )
+      ) {
+        return {
+          ok: false,
+          error: '자동 감지 설정 또는 원문 변경'
         };
       }
     }
@@ -3531,6 +3682,21 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sourceSite: getAiSourceSite(aiTab.url)
       });
     })();
+
+    return true;
+  }
+
+  if (msg.action === 'ctbInitialAutoRun') {
+    ctbQueueReturnMutation(function() {
+      return ctbHandleInitialAutoRun(msg, sender);
+    })
+      .then(sendResponse)
+      .catch(function(error) {
+        sendResponse({
+          ok: false,
+          error: error?.message || '신규 자동전송 실패'
+        });
+      });
 
     return true;
   }

@@ -290,3 +290,120 @@ if (document.readyState === 'loading') {
 } else {
  initBridgeCompleteNotifyToggles();
 }
+
+const CTB_INITIAL_AUTO_KEY =
+  'bridge_initial_auto_run_v1';
+
+async function initCtbInitialAutoRun() {
+  const toggle = $('bridge-initial-auto-run');
+  const status = $('bridge-initial-auto-status');
+
+  if (!toggle || !status) return;
+
+  async function render() {
+    const data =
+      await chrome.storage.local.get(
+        CTB_INITIAL_AUTO_KEY
+      );
+
+    const config = data[CTB_INITIAL_AUTO_KEY];
+
+    toggle.checked = config?.enabled === true;
+
+    if (!toggle.checked) {
+      status.textContent = 'OFF · 기존 수동 작업 유지';
+      return;
+    }
+
+    let target = null;
+
+    try {
+      target = await chrome.tabs.get(config.tabId);
+    } catch {}
+
+    status.textContent =
+      target && ctbPopupIsGptConversation(target.url)
+        ? 'ON · 지정 GPT 탭 감시 중'
+        : 'ON · 대상 GPT 탭 재지정 필요';
+  }
+
+  try {
+    await render();
+    toggle.disabled = false;
+  } catch {
+    status.textContent = '설정 조회 실패';
+    return;
+  }
+
+  toggle.addEventListener('change', async function() {
+    const enabled = toggle.checked;
+
+    toggle.disabled = true;
+
+    try {
+      if (!enabled) {
+        await chrome.storage.local.set({
+          [CTB_INITIAL_AUTO_KEY]: {enabled: false}
+        });
+      } else {
+        const tabs = await chrome.tabs.query({
+          active: true,
+          currentWindow: true
+        });
+
+        const tab = tabs[0];
+
+        if (
+          !Number.isInteger(tab?.id) ||
+          !ctbPopupIsGptConversation(tab.url)
+        ) {
+          throw Error('ChatGPT 대화 탭에서 활성화하세요.');
+        }
+
+        await chrome.storage.local.set({
+          [CTB_INITIAL_AUTO_KEY]: {
+            enabled: true,
+            tabId: tab.id,
+            epoch: crypto.randomUUID()
+          }
+        });
+      }
+
+      await render();
+    } catch (error) {
+      try {
+        await render();
+      } catch {}
+
+      status.textContent =
+        error?.message || '설정 저장 실패';
+    } finally {
+      toggle.disabled = false;
+    }
+  });
+}
+
+function ctbPopupIsGptConversation(value) {
+  try {
+    const url = new URL(value);
+
+    return (
+      url.protocol === 'https:' &&
+      ['chatgpt.com', 'chat.openai.com']
+        .includes(url.hostname) &&
+      /(?:^|\/)c\/[a-zA-Z0-9-]+\/?$/
+        .test(url.pathname)
+    );
+  } catch {
+    return false;
+  }
+}
+
+if (document.readyState === 'loading') {
+  document.addEventListener(
+    'DOMContentLoaded',
+    initCtbInitialAutoRun
+  );
+} else {
+  initCtbInitialAutoRun();
+}
