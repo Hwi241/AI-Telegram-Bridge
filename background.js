@@ -1644,7 +1644,8 @@ const CTB_AUTO_RETURN_WATCH_ALARM =
 const CTB_AUTO_RETURN_WATCH_STATUSES = new Set([
   'sending',
   'awaiting_job',
-  'awaiting_result'
+  'awaiting_result',
+  'awaiting_gpt'
 ]);
 
 let ctbReturnDeliveryBusy = false;
@@ -1822,10 +1823,17 @@ async function ctbSyncReturnWatchAlarm() {
   });
 
   if (active) {
-    chrome.alarms.create(
-      CTB_AUTO_RETURN_WATCH_ALARM,
-      { periodInMinutes: 0.5 }
+    const existing = await chrome.alarms.get(
+      CTB_AUTO_RETURN_WATCH_ALARM
     );
+
+    if (!existing) {
+      chrome.alarms.create(
+        CTB_AUTO_RETURN_WATCH_ALARM,
+        {periodInMinutes: 0.5}
+      );
+    }
+
     return;
   }
 
@@ -1834,13 +1842,90 @@ async function ctbSyncReturnWatchAlarm() {
   );
 }
 
+async function ctbTryRestoreGptChain(route) {
+  if (
+    route?.status !== 'awaiting_gpt' ||
+    route.phase !== 'waiting_gpt_response' ||
+    route.chainEnabled !== true ||
+    !route.recoveryUserKey
+  ) {
+    return false;
+  }
+
+  try {
+    const tab = await chrome.tabs.get(
+      route.sourceTabId
+    );
+
+    if (
+      !tab ||
+      tab.discarded === true ||
+      ctbReturnConversationUrl(tab.url) !==
+        route.sourceConversationUrl
+    ) {
+      return false;
+    }
+
+    const result = await chrome.tabs.sendMessage(
+      tab.id,
+      {
+        action: 'ctbRestoreGptChain',
+        route: {
+          routeId: route.routeId,
+          token: route.token,
+          status: route.status,
+          phase: route.phase,
+          chainEnabled: route.chainEnabled,
+          sourceConversationUrl:
+            route.sourceConversationUrl,
+          recoveryUserKey: route.recoveryUserKey
+        }
+      }
+    );
+
+    return result?.ok === true;
+  } catch (error) {
+    return false;
+  }
+}
+
+function ctbCanRestoreTelegramRoute(route, routes) {
+  if (
+    route?.status !== 'awaiting_result' ||
+    !ctbValidateTelegramRecoveryAnchor(
+      route.jobRecoveryAnchor
+    ) ||
+    !/^J\d{4,}-\d{6}-\d{2}$/.test(route.jobId || '')
+  ) {
+    return false;
+  }
+
+  const active = routes.filter(function(item) {
+    return (
+      item.telegramTabId === route.telegramTabId &&
+      [
+        'sending',
+        'awaiting_job',
+        'awaiting_result',
+        'delivering'
+      ].includes(item.status)
+    );
+  });
+
+  return (
+    active.length === 1 &&
+    active[0].token === route.token
+  );
+}
+
 async function ctbHandleReturnWatchAlarm() {
-  const routes = (await ctbReadReturnRoutes())
-    .filter(function(route) {
-      return CTB_AUTO_RETURN_WATCH_STATUSES.has(
-        route.status
-      );
-    });
+  const allRoutes = await ctbReadReturnRoutes();
+
+  const routes = allRoutes.filter(function(route) {
+    return CTB_AUTO_RETURN_WATCH_STATUSES.has(
+      route.status
+    );
+  });
 
   if (!routes.length) {
     await ctbSyncReturnWatchAlarm();
@@ -1848,6 +1933,11 @@ async function ctbHandleReturnWatchAlarm() {
   }
 
   for (const route of routes) {
+    if (route.status === 'awaiting_gpt') {
+      await ctbTryRestoreGptChain(route);
+      continue;
+    }
+
     let tab = null;
 
     try {
@@ -1878,7 +1968,16 @@ async function ctbHandleReturnWatchAlarm() {
         tab.id,
         {
           action: 'ctbAutoReturnWatch',
-          token: route.token
+          token: route.token,
+          recoveryRoute:
+            ctbCanRestoreTelegramRoute(route, allRoutes)
+              ? {
+                  token: route.token,
+                  status: route.status,
+                  jobId: route.jobId,
+                  jobRecoveryAnchor: route.jobRecoveryAnchor
+                }
+              : null
         }
       );
 
@@ -1964,6 +2063,34 @@ function ctbValidTelegramSender(sender, route, token) {
   );
 }
 
+function ctbValidateTelegramRecoveryAnchor(anchor) {
+  if (
+    !anchor ||
+    typeof anchor.chatKey !== 'string' ||
+    !anchor.chatKey ||
+    anchor.chatKey.length > 1024 ||
+    typeof anchor.key !== 'string' ||
+    !Number.isSafeInteger(anchor.order) ||
+    anchor.order <= 0
+  ) {
+    return null;
+  }
+
+  const match = anchor.key.match(
+    /^in:(?:data-mid|data-message-id|data-msg-id|data-id):(\d+)$/
+  );
+
+  if (!match || Number(match[1]) !== anchor.order) {
+    return null;
+  }
+
+  return {
+    chatKey: anchor.chatKey,
+    key: anchor.key,
+    order: anchor.order
+  };
+}
+
 async function ctbHandleReturnJob(message, sender) {
   const route = await ctbReadReturnRoute(message.token);
 
@@ -1987,7 +2114,11 @@ async function ctbHandleReturnJob(message, sender) {
       {
         status: 'awaiting_result',
         jobId: message.jobId,
-        phase: 'waiting_begin_or_ready'
+        phase: 'waiting_begin_or_ready',
+        jobRecoveryAnchor:
+          ctbValidateTelegramRecoveryAnchor(
+            message.recoveryAnchor
+          )
     }
   );
 
@@ -2113,6 +2244,12 @@ async function ctbHandleReturnReady(message, sender) {
           result?.documentHidden === true,
         gptVisibilityState:
           String(result?.visibilityState || ''),
+        recoveryUserKey:
+          sent &&
+          typeof result?.recoveryUserKey === 'string' &&
+          result.recoveryUserKey.length <= 256
+            ? result.recoveryUserKey
+            : '',
         completedAt: Date.now()
       }
     );
