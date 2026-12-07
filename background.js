@@ -1995,6 +1995,9 @@ async function ctbHandleReturnWatchAlarm() {
               'telegram_watch_unconfirmed'
             ),
           diagnosticAt: Date.now(),
+          lastHealthyAt: result?.ok
+            ? Date.now()
+            : Number(route.lastHealthyAt || 0),
           telegramDocumentHidden:
             result?.documentHidden === true,
           telegramVisibilityState:
