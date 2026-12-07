@@ -2846,7 +2846,216 @@ async function ctbHandleInitialAutoRun(message, sender) {
 }
 
 // AI → Telegram
-async function handleAiToTelegram(
+let ctbBridgeTransferDepth = 0;
+let ctbRefreshInProgress = false;
+
+async function ctbWithTransferGuard(operation) {
+  if (ctbRefreshInProgress) {
+    return {
+      ok: false,
+      error: 'GPT 새로고침 중입니다. 완료 후 다시 전송해주세요.'
+    };
+  }
+
+  ctbBridgeTransferDepth++;
+
+  try {
+    return await operation();
+  } finally {
+    ctbBridgeTransferDepth--;
+  }
+}
+
+const CTB_GPT_REFRESH_KEY_BG =
+  'bridge_gpt_auto_refresh_v1';
+
+function ctbGetRefreshRoutePermission(routes, tabId, url) {
+  const related = routes.filter(route =>
+    route.sourceTabId === tabId ||
+    route.sourceConversationUrl === url
+  );
+
+  if (related.some(route =>
+    ['sending','delivering','chain_dispatching']
+      .includes(route.status)
+  )) {
+    return {ok:false};
+  }
+
+  const waiting = related.filter(route =>
+    route.status === 'awaiting_gpt'
+  );
+
+  if (waiting.length > 1) {
+    return {ok:false};
+  }
+
+  const chain = waiting[0];
+
+  if (
+    chain &&
+    (
+      chain.sourceTabId !== tabId ||
+      chain.sourceConversationUrl !== url ||
+      chain.phase !== 'waiting_gpt_response' ||
+      !chain.recoveryUserKey
+    )
+  ) {
+    return {ok:false};
+  }
+
+  return {
+    ok:true,
+    chainToken: chain?.token || ''
+  };
+}
+
+async function ctbWaitRefreshedGptDocument(
+  tabId, url, oldDocumentId
+) {
+  const deadline = Date.now() + 20000;
+
+  while (Date.now() < deadline) {
+    try {
+      const tab = await chrome.tabs.get(tabId);
+
+      if (
+        ctbReturnConversationUrl(tab.url) !== url
+      ) {
+        return false;
+      }
+
+      if (tab.status === 'complete') {
+        const probe = await chrome.tabs.sendMessage(
+          tabId,
+          {action:'ctbGptRefreshProbe'},
+          {frameId:0}
+        );
+
+        if (
+          probe?.ok === true &&
+          probe.conversationUrl === url &&
+          probe.documentId &&
+          probe.documentId !== oldDocumentId
+        ) {
+          return true;
+        }
+      }
+    } catch {}
+
+    await new Promise(resolve =>
+      setTimeout(resolve,500)
+    );
+  }
+
+  return false;
+}
+
+async function ctbHandleGptRefresh(message,sender) {
+  const tabId = sender?.tab?.id;
+  const url = ctbReturnConversationUrl(
+    sender?.tab?.url
+  );
+
+  if (
+    !Number.isInteger(tabId) ||
+    sender.frameId !== 0 ||
+    !url ||
+    url !== message.conversationUrl ||
+    typeof message.documentId !== 'string' ||
+    !message.documentId ||
+    message.documentId.length > 64 ||
+    ctbRefreshInProgress ||
+    ctbBridgeTransferDepth > 0 ||
+    ctbReturnDeliveryBusy ||
+    ctbChatgptCodeCaptureBusy
+  ) {
+    return {ok:false};
+  }
+
+  ctbRefreshInProgress = true;
+
+  try {
+    const data = await chrome.storage.local.get(
+      CTB_GPT_REFRESH_KEY_BG
+    );
+
+    const config = data[CTB_GPT_REFRESH_KEY_BG];
+
+    if (
+      config?.enabled !== true ||
+      config.tabId !== tabId ||
+      config.epoch !== message.epoch
+    ) {
+      return {ok:false};
+    }
+
+    const tab = await chrome.tabs.get(tabId);
+
+    if (
+      tab.discarded ||
+      tab.status !== 'complete' ||
+      ctbReturnConversationUrl(tab.url) !== url
+    ) {
+      return {ok:false};
+    }
+
+    const routes = await ctbReadReturnRoutes();
+
+    const permission =
+      ctbGetRefreshRoutePermission(
+        routes,tabId,url
+      );
+
+    if (!permission.ok) return {ok:false};
+
+    let result = null;
+
+    try {
+      result = await chrome.tabs.sendMessage(
+        tabId,
+        {
+          action:'ctbCommitGptRefresh',
+          epoch:config.epoch,
+          documentId:message.documentId,
+          conversationUrl:url,
+          chainToken:permission.chainToken
+        },
+        {frameId:0}
+      );
+
+    } catch {
+      // 새로고침으로 응답 채널이 끊겼을 수 있다.
+      // 즉시 재호출하지 않고 새 문서 확인으로 진행.
+    }
+
+    if (result?.ok === false) {
+      return {ok:false};
+    }
+
+    const ready = await ctbWaitRefreshedGptDocument(
+      tabId,
+      url,
+      message.documentId
+    );
+
+    return {
+      ok:ready,
+      refreshed:ready
+    };
+
+  } finally {
+    ctbRefreshInProgress = false;
+  }
+}
+
+async function handleAiToTelegram(...args) {
+  return ctbWithTransferGuard(
+    () => handleAiToTelegramImpl(...args)
+  );
+}
+
+async function handleAiToTelegramImpl(
   senderTabId,
   autoSend,
   sourceRequest,
@@ -3328,7 +3537,13 @@ async function findAiTab(aiTarget) {
   return findTab(pattern);
 }
 
-async function handleTelegramToAi(senderTabId, autoSend, tgCopyMode, aiTarget, targetTabId) {
+async function handleTelegramToAi(...args) {
+  return ctbWithTransferGuard(
+    () => handleTelegramToAiImpl(...args)
+  );
+}
+
+async function handleTelegramToAiImpl(senderTabId, autoSend, tgCopyMode, aiTarget, targetTabId) {
   const tgTab = await findTelegramTab();
   if (!tgTab) return { ok: false, error: 'web.telegram.org 탭을 열고 봇 채팅방을 선택해주세요.' };
   var aiTab = null;
@@ -3696,6 +3911,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           ok: false,
           error: error?.message || '신규 자동전송 실패'
         });
+      });
+
+    return true;
+  }
+
+  if (msg.action === 'ctbRequestGptRefresh') {
+    ctbQueueReturnMutation(function() {
+      return ctbHandleGptRefresh(msg,sender);
+    })
+      .then(sendResponse)
+      .catch(function() {
+        sendResponse({ok:false});
       });
 
     return true;

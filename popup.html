@@ -177,6 +177,23 @@
          style="margin-top:6px;font-size:10px;color:#8888cc;line-height:1.5">
       현재 ChatGPT 탭에서 활성화
     </div>
+    <div style="height:1px;background:#333366;margin:10px 0"></div>
+    <label style="display:flex;align-items:center;gap:7px;font-size:12px;cursor:pointer">
+      <input type="checkbox" id="bridge-gpt-refresh-toggle" disabled />
+      <span>GPT 주기적 새로고침</span>
+    </label>
+    <label style="display:flex;align-items:center;gap:6px;margin-top:8px;font-size:11px">
+      새로고침 주기
+      <input id="bridge-gpt-refresh-minutes"
+        type="number" min="1" max="120" step="1" value="3"
+        style="width:56px;padding:4px;background:#222244;color:#e0e0e0;border:1px solid #333366;border-radius:4px"
+        disabled />
+      분
+    </label>
+    <div id="bridge-gpt-refresh-status"
+      style="margin-top:6px;font-size:10px;color:#8888cc;line-height:1.5">
+      OFF
+    </div>
   </div>
 
   <div class="label">사용법</div>

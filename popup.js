@@ -407,3 +407,133 @@ if (document.readyState === 'loading') {
 } else {
   initCtbInitialAutoRun();
 }
+
+const CTB_GPT_REFRESH_KEY =
+  'bridge_gpt_auto_refresh_v1';
+
+function ctbRefreshMinutes(value) {
+  const n = Number(value);
+
+  return Number.isInteger(n) && n >= 1 && n <= 120
+    ? n : 3;
+}
+
+async function initCtbGptRefresh() {
+  const toggle = $('bridge-gpt-refresh-toggle');
+  const minutes = $('bridge-gpt-refresh-minutes');
+  const status = $('bridge-gpt-refresh-status');
+
+  if (!toggle || !minutes || !status) return;
+
+  async function read() {
+    const data = await chrome.storage.local.get(
+      CTB_GPT_REFRESH_KEY
+    );
+    return data[CTB_GPT_REFRESH_KEY] || {};
+  }
+
+  async function render() {
+    const config = await read();
+
+    toggle.checked = config.enabled === true;
+    minutes.value = String(
+      ctbRefreshMinutes(config.minutes)
+    );
+
+    let target = null;
+
+    if (toggle.checked) {
+      try {
+        target = await chrome.tabs.get(config.tabId);
+      } catch {}
+    }
+
+    status.textContent = !toggle.checked
+      ? 'OFF · 주기 저장됨'
+      : target && ctbPopupIsGptConversation(target.url)
+        ? 'ON · ' + minutes.value + '분마다 확인'
+        : 'ON · 대상 GPT 탭 재지정 필요';
+  }
+
+  async function save(changeToggle) {
+    const enabled = toggle.checked;
+    const value = Number(minutes.value);
+
+    toggle.disabled = true;
+    minutes.disabled = true;
+
+    try {
+      const old = await read();
+
+      if (
+        !Number.isInteger(value) ||
+        value < 1 || value > 120
+      ) {
+        throw Error('1~120분 사이의 정수를 입력하세요.');
+      }
+      const next = {
+        ...old,
+        minutes: value,
+        enabled: changeToggle
+          ? enabled
+          : old.enabled === true,
+        epoch: crypto.randomUUID()
+      };
+
+      if (changeToggle && next.enabled) {
+        const tabs = await chrome.tabs.query({
+          active: true,
+          currentWindow: true
+        });
+
+        const tab = tabs[0];
+
+        if (
+          !Number.isInteger(tab?.id) ||
+          !ctbPopupIsGptConversation(tab.url)
+        ) {
+          throw Error('ChatGPT 대화 탭에서 활성화하세요.');
+        }
+
+        next.tabId = tab.id;
+      }
+
+      await chrome.storage.local.set({
+        [CTB_GPT_REFRESH_KEY]: next
+      });
+
+      await render();
+
+    } catch (error) {
+      try { await render(); } catch {}
+
+      status.textContent =
+        error?.message || '설정 저장 실패';
+
+    } finally {
+      toggle.disabled = false;
+      minutes.disabled = false;
+    }
+  }
+
+  try {
+    await render();
+    toggle.disabled = false;
+    minutes.disabled = false;
+  } catch {
+    status.textContent = '설정 조회 실패';
+    return;
+  }
+
+  toggle.addEventListener('change', () => save(true));
+  minutes.addEventListener('change', () => save(false));
+}
+
+if (document.readyState === 'loading') {
+  document.addEventListener(
+    'DOMContentLoaded',
+    initCtbGptRefresh
+  );
+} else {
+  initCtbGptRefresh();
+}

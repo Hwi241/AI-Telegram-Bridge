@@ -6,7 +6,7 @@ window.__AI_TELEGRAM_BRIDGE_CONTENT_LOADED__ = true;
 
 // content.js v5.0
 // Claude, ChatGPT, Gemini, Telegram 범용 지원
-const CTB_RUNTIME_BUILD = '070-1-test';
+const CTB_RUNTIME_BUILD = '071-8-test';
 
 console.log(
   '[CTB] content runtime ' +
@@ -1763,6 +1763,126 @@ function ctbRestoreGptChain(route) {
     ok: true,
     restored: true
   };
+}
+
+const CTB_GPT_REFRESH_KEY =
+  'bridge_gpt_auto_refresh_v1';
+
+const CTB_GPT_REFRESH_CHECKPOINT =
+  'ctb_gpt_refresh_checkpoint_v1';
+
+const ctbGptRefreshDocumentId =
+  SITE === 'chatgpt'
+    ? crypto.randomUUID()
+    : '';
+
+function ctbGetRefreshCheckpoint(config, previous, now) {
+  const minutes = Number(config?.minutes);
+
+  const interval =
+    Number.isInteger(minutes) &&
+    minutes >= 1 &&
+    minutes <= 120
+      ? minutes * 60000
+      : 180000;
+
+  if (
+    previous?.epoch === config.epoch &&
+    Number.isFinite(previous.nextAt) &&
+    previous.nextAt > 0
+  ) {
+    return previous;
+  }
+
+  return {
+    epoch: config.epoch,
+    nextAt: now + interval
+  };
+}
+
+function ctbReadRefreshCheckpoint() {
+  try {
+    return JSON.parse(
+      sessionStorage.getItem(
+        CTB_GPT_REFRESH_CHECKPOINT
+      ) || 'null'
+    );
+  } catch {
+    return null;
+  }
+}
+
+function ctbSaveRefreshCheckpoint(value) {
+  try {
+    sessionStorage.setItem(
+      CTB_GPT_REFRESH_CHECKPOINT,
+      JSON.stringify(value)
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function ctbGptRefreshDomReady() {
+  if (
+    SITE !== 'chatgpt' ||
+    !/(?:^|\/)c\/[a-zA-Z0-9-]+\/?$/
+      .test(location.pathname)
+  ) {
+    return false;
+  }
+
+  const verification = Array.from(
+    document.querySelectorAll(
+      'iframe[src*="challenges.cloudflare.com"],' +
+      'iframe[src*="captcha"],' +
+      '#challenge-form'
+    )
+  ).some(chatgpt_isVisible);
+
+  if (verification) return false;
+
+  const input = chatgpt_getInputEl();
+
+  return !!(
+    input &&
+    chatgpt_getComposerForm(input)
+  );
+}
+
+function ctbGptRefreshComposerSafe() {
+  if (!ctbGptRefreshDomReady()) return false;
+
+  const input = chatgpt_getInputEl();
+
+  if (!input) return false;
+
+  const attachments =
+    chatgpt_getAttachmentState(input);
+
+  const active = document.activeElement;
+
+  if (
+    active &&
+    active !== input &&
+    !input.contains(active) &&
+    active.matches(
+      'input,textarea,[contenteditable="true"]'
+    )
+  ) {
+    return false;
+  }
+
+  return (
+    !chatgpt_isStreaming() &&
+    !chatgpt_pasteInput.__busy &&
+    chatgpt_normalizeComposerText(
+      getContentEditablePlainText(input)
+    ) === '' &&
+    attachments.count === 0 &&
+    !attachments.busy
+  );
 }
 
 const CTB_INITIAL_AUTO_KEY =
@@ -11530,6 +11650,179 @@ function injectAIWidget() {
     }
   }
 
+  let refreshConfig = null;
+  let refreshRevision = 0;
+  let refreshRequestBusy = false;
+  let refreshRetryAt = 0;
+
+  function ctbLocalRefreshSafe() {
+    return (
+      !initialAutoBusy &&
+      !initialAutoCandidate &&
+      !telegramSendQueued &&
+      !telegramSendQueueSending &&
+      !ctbChainWatcher.sending &&
+      !ctbChainWatcher.candidateRoot &&
+      !btn1.disabled &&
+      !document.getElementById('ctb-tg-btn2')?.disabled &&
+      ctbGptRefreshComposerSafe()
+    );
+  }
+
+  function ctbRefreshConfigMatches(config) {
+    return (
+      SITE === 'chatgpt' &&
+      config?.enabled === true &&
+      !!config.epoch &&
+      config.tabId === ctbPanelSenderTabId
+    );
+  }
+
+  if (SITE === 'chatgpt') {
+    const revision = refreshRevision;
+
+    chrome.storage.local.get(
+      CTB_GPT_REFRESH_KEY,
+      function(result) {
+        if (
+          !chrome.runtime.lastError &&
+          revision === refreshRevision
+        ) {
+          refreshConfig =
+            result?.[CTB_GPT_REFRESH_KEY] || null;
+        }
+      }
+    );
+
+    chrome.storage.onChanged.addListener(
+      function(changes, area) {
+        if (
+          area === 'local' &&
+          changes[CTB_GPT_REFRESH_KEY]
+        ) {
+          refreshRevision++;
+          refreshConfig =
+            changes[CTB_GPT_REFRESH_KEY].newValue || null;
+          refreshRetryAt = 0;
+        }
+      }
+    );
+
+    chrome.runtime.onMessage.addListener(
+      function(msg, sender, sendResponse) {
+        if (msg.action === 'ctbGptRefreshProbe') {
+          sendResponse({
+            ok: ctbGptRefreshDomReady(),
+            documentId: ctbGptRefreshDocumentId,
+            conversationUrl:
+              normalizeAutoReturnConversationUrl(location.href)
+          });
+
+          return true;
+        }
+
+        if (msg.action !== 'ctbCommitGptRefresh') return;
+
+        const config = refreshConfig;
+
+        if (
+          !ctbRefreshConfigMatches(config) ||
+          msg.epoch !== config.epoch ||
+          msg.documentId !== ctbGptRefreshDocumentId ||
+          msg.conversationUrl !==
+            normalizeAutoReturnConversationUrl(location.href) ||
+          !ctbLocalRefreshSafe() ||
+          (
+            ctbChainWatcher.active &&
+            ctbChainWatcher.token !== msg.chainToken
+          )
+        ) {
+          sendResponse({ok:false});
+          return true;
+        }
+
+        const now = Date.now();
+        const checkpoint = ctbReadRefreshCheckpoint();
+
+        if (
+          checkpoint?.epoch !== config.epoch ||
+          !Number.isFinite(checkpoint.nextAt) ||
+          checkpoint.nextAt > now
+        ) {
+          sendResponse({ok:false});
+          return true;
+        }
+
+        const next = ctbGetRefreshCheckpoint(
+          config, null, now
+        );
+
+        if (!ctbSaveRefreshCheckpoint(next)) {
+          sendResponse({ok:false});
+          return true;
+        }
+
+        sendResponse({
+          ok: true,
+          documentId: ctbGptRefreshDocumentId
+        });
+
+        location.reload();
+        return true;
+      }
+    );
+  }
+
+  async function ctbCheckGptRefresh() {
+    const config = refreshConfig;
+
+    if (
+      !ctbRefreshConfigMatches(config) ||
+      refreshRequestBusy
+    ) {
+      return;
+    }
+
+    const now = Date.now();
+    const previous = ctbReadRefreshCheckpoint();
+
+    const checkpoint = ctbGetRefreshCheckpoint(
+      config, previous, now
+    );
+
+    if (
+      previous !== checkpoint &&
+      !ctbSaveRefreshCheckpoint(checkpoint)
+    ) {
+      return;
+    }
+
+    if (
+      now < checkpoint.nextAt ||
+      now < refreshRetryAt ||
+      !ctbLocalRefreshSafe()
+    ) {
+      return;
+    }
+
+    refreshRequestBusy = true;
+    refreshRetryAt = now + 15000;
+
+    try {
+      await chrome.runtime.sendMessage({
+        action: 'ctbRequestGptRefresh',
+        epoch: config.epoch,
+        documentId: ctbGptRefreshDocumentId,
+        conversationUrl:
+          normalizeAutoReturnConversationUrl(location.href)
+      });
+    } catch {
+      // 전송 재시도 없음.
+    } finally {
+      refreshRequestBusy = false;
+    }
+  }
+
   function checkStreaming() {
     if (isCurrentPageAI) {
       var localStreaming = false;
@@ -11543,6 +11836,7 @@ function injectAIWidget() {
       if (SITE === 'chatgpt') {
         ctbCheckInitialAutoRun(localStreaming)
           .catch(function() {});
+        ctbCheckGptRefresh().catch(function() {});
       }
 
       return;
