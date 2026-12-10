@@ -6,7 +6,7 @@ window.__AI_TELEGRAM_BRIDGE_CONTENT_LOADED__ = true;
 
 // content.js v5.0
 // Claude, ChatGPT, Gemini, Telegram 범용 지원
-const CTB_RUNTIME_BUILD = '073-13-test';
+const CTB_RUNTIME_BUILD = '074-2-test';
 
 console.log(
   '[CTB] content runtime ' +
@@ -4316,6 +4316,30 @@ function ctbRenderReportJobList() {
   container.style.display = 'block';
 }
 
+function ctbReadRunStage(text) {
+  return String(text || '')
+    .replace(/\r\n?/g, '\n')
+    .match(/^\/run[ \t]*\n[ \t\n]*\[(\d+-\d+)\]/)?.[1]
+    || '';
+}
+
+function ctbReadJobStage(text) {
+  const lines = String(text || '')
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .filter(Boolean);
+
+  const indexes = lines.map((line, index) =>
+    /^Job:\s*J\d{4,}-\d{6}-\d{2}$/.test(line)
+      ? index : -1
+  ).filter(index => index >= 0);
+
+  if (indexes.length !== 1) return '';
+
+  return lines[indexes[0] + 1]
+    ?.match(/^RUN\s+·\s+(\d+-\d+)$/)?.[1] || '';
+}
+
 function ctbPendingJobNumericId(entry) {
   const match = String(entry?.key || '').match(
     /^(?:in|out):data-(?:mid|message-id|msg-id|id):([1-9]\d*)$/
@@ -4332,6 +4356,69 @@ function ctbPendingJobNumericId(entry) {
 
 function ctbPendingJobStorageKey(token) {
   return 'ctb_pending_job_v1_' + token;
+}
+
+function ctbReadLegacyPendingStage(token) {
+  try {
+    const anchor = JSON.parse(
+      sessionStorage.getItem(
+        ctbPendingJobStorageKey(token)
+      ) || 'null'
+    );
+
+    if (
+      anchor?.version !== 1 ||
+      anchor.chatKey !== telegram_getCurrentChatKey()
+    ) return '';
+
+    const entries = telegram_getOutgoingBubbleEntries();
+
+    const indexes = entries.map((entry, index) =>
+      entry.key === anchor.key &&
+      entry.order === anchor.order
+        ? index : -1
+    ).filter(index => index >= 0);
+
+    if (indexes.length !== 1) return '';
+
+    let nextId = null;
+    let length = 0;
+    const parts = [];
+
+    for (
+      let i = indexes[0];
+      i >= 0 && parts.length < 200;
+      i--
+    ) {
+      const entry = entries[i];
+      const id = ctbPendingJobNumericId(entry);
+
+      if (
+        id === null ||
+        (nextId !== null && id !== nextId - 1)
+      ) break;
+
+      nextId = id;
+      length += entry.text.length;
+      if (length > 250000) break;
+
+      parts.unshift(entry.text);
+
+      const matches = [
+        parts.join(''),
+        parts.join('\n')
+      ].filter(text =>
+        ctbChainIsRunInstruction(text)
+      ).map(ctbReadRunStage).filter(Boolean);
+
+      if (matches.length) {
+        return new Set(matches).size === 1
+          ? matches[0] : '';
+      }
+    }
+  } catch {}
+
+  return '';
 }
 
 function ctbPersistPendingJobAnchor(
@@ -4489,7 +4576,8 @@ function ctbPendingJobAfterAnchor(entries,anchor) {
         job = {
           jobId:match[1],
           key:entry.key,
-          order:entry.order
+          order:entry.order,
+          runStage:ctbReadJobStage(text)
         };
       }
     }
@@ -4576,6 +4664,7 @@ function ctbRestorePendingTelegramJob(token) {
     action:'ctbAutoReturnJob',
     token,
     jobId:job.jobId,
+    runStage:job.runStage || '',
     recoveryAnchor:{
       chatKey,
       key:job.key,
@@ -4598,7 +4687,11 @@ function ctbRestorePendingTelegramJob(token) {
   return true;
 }
 
-function ctbRegisterReportProbe(routeToken) {
+function ctbRegisterReportProbe(
+  routeToken,
+  runStage = '',
+  boundedOnly = false
+) {
   if (
     typeof routeToken !== 'string' ||
     !routeToken
@@ -4629,17 +4722,6 @@ function ctbRegisterReportProbe(routeToken) {
         return probe.active;
       });
 
-  // 이전 작업의 Job 연결이 확인되기 전에는
-  // 다음 작업을 등록하지 않는다.
-  if (activeProbes.some(function(probe) {
-    return (
-      !probe.jobId ||
-      probe.jobConfirmed !== true
-    );
-  })) {
-    return null;
-  }
-
   // 기존 단일 수집기는 계속 재사용하되,
   // 이미 사용 중이면 독립 인스턴스를 생성한다.
   const probe = activeProbes.includes(ctbReportProbe)
@@ -4648,6 +4730,8 @@ function ctbRegisterReportProbe(routeToken) {
 
   ctbReportProbes.set(routeToken, probe);
   ctbRenderReportJobList();
+  probe.runStage = runStage;
+  probe.boundedOnly = boundedOnly === true;
   ctbReportProbeArm(routeToken, probe);
 
   return probe;
@@ -4725,8 +4809,20 @@ function ctbObserveRegisteredReportProbes(descriptor) {
       return;
     }
 
+    const stage = ctbReadJobStage(source);
+
     const pending = active.filter(probe =>
-      probe.active && !probe.jobId
+      probe.active &&
+      !probe.jobId &&
+      (
+        probe.runStage
+          ? probe.runStage === stage
+          : !active.some(other =>
+              other !== probe &&
+              !other.jobId &&
+              other.runStage === stage
+            )
+      )
     );
 
     if (pending.length !== 1) {
@@ -4757,6 +4853,7 @@ function ctbObserveRegisteredReportProbes(descriptor) {
   // 단일 Job의 기존 검증·수집 방식은 유지한다.
   if (
     active.length === 1 &&
+    !active[0].boundedOnly &&
     ctbReportProbes.size === 1 &&
     ctbReportDispatchState.knownJobIds.size <= 1 &&
     !ctbReportDispatchState.blockedJobId
@@ -5266,10 +5363,17 @@ function ctbSyncCancelledAutoReturnRoute(
     return;
   }
 
+  if (probe.jobId) {
+    ctbReportDispatchState.knownJobIds.add(probe.jobId);
+  }
+
   ctbReportProbeStop(
     'cancelled',
-    '⛔ GPT 자동전달 취소됨',
-    'err',
+    route.phase === 'latest_run_replaced'
+      ? '이전 RUN 종료 · 최신 RUN 감시'
+      : '⛔ GPT 자동전달 취소됨',
+    route.phase === 'latest_run_replaced'
+      ? '' : 'err',
     probe
   );
 
@@ -5694,6 +5798,13 @@ function ctbReportProbeObserve(
 
   if (jobLine) {
     const nextJobId = jobLine.replace(/^Job:\s*/, '');
+    const runStage = ctbReadJobStage(normalizedText);
+
+    if (
+      !probe.jobId &&
+      probe.runStage &&
+      probe.runStage !== runStage
+    ) return;
 
     if (
       probe.jobId &&
@@ -5719,6 +5830,7 @@ function ctbReportProbeObserve(
           action: 'ctbAutoReturnJob',
           token: requestedRouteToken,
           jobId: nextJobId,
+          runStage,
           recoveryAnchor: {
             chatKey: probe.chatKey,
             key: descriptor.key,
@@ -5726,6 +5838,23 @@ function ctbReportProbeObserve(
           }
         }, function(result) {
           const runtimeError = chrome.runtime.lastError;
+
+          if (result?.ignored === true) {
+            probe.jobId = '';
+            probe.jobConfirmed = false;
+            probe.status = 'waiting_job';
+            probe.candidates = [];
+            probe.beginSeen = false;
+            probe.readySeen = false;
+
+            ctbReportProbeShow(
+              '⏳ 최신 RUN의 Job 확인 대기',
+              '',
+              probe
+            );
+
+            return;
+          }
 
           if (
             probe.status === 'cancelled' ||
@@ -5847,6 +5976,11 @@ function ctbReportProbeObserve(
   }
 
   if (
+    probe.boundedOnly &&
+    !probe.beginSeen
+  ) return;
+
+  if (
     !ctbReportProbeAddCandidate(
       descriptor,
       parsed.body,
@@ -5908,6 +6042,7 @@ function ctbReportProbeObserve(
   const result = ctbReportProbeBuildResult(probe);
 
   const legacyValid =
+    !probe.boundedOnly &&
     !probe.beginSeen &&
     !probe.foreignJobSeen &&
     result.candidateCount === 1;
@@ -9982,6 +10117,47 @@ function runBridgeRefreshHandler(key, done) {
   }
 }
 
+let ctbLiveTabRefreshBusy = false;
+let ctbLiveTabRefreshPending = false;
+
+function ctbRefreshLiveAiTabs() {
+  if (SITE !== 'telegram') return;
+
+  if (ctbLiveTabRefreshBusy) {
+    ctbLiveTabRefreshPending = true;
+    return;
+  }
+
+  ctbLiveTabRefreshBusy = true;
+
+  const finish = function() {
+    ctbLiveTabRefreshBusy = false;
+
+    if (ctbLiveTabRefreshPending) {
+      ctbLiveTabRefreshPending = false;
+      ctbRefreshLiveAiTabs();
+    }
+  };
+
+  try {
+    runBridgeRefreshHandler(
+      'aiSource',
+      function() {
+        try {
+          runBridgeRefreshHandler(
+            'tgTarget',
+            finish
+          );
+        } catch {
+          finish();
+        }
+      }
+    );
+  } catch {
+    finish();
+  }
+}
+
 function isBridgeAIPage() {
   return SITE === 'chatgpt' || SITE === 'claude' || SITE === 'gemini';
 }
@@ -10095,8 +10271,8 @@ function ctbGetAutomationHealth(route, now, local) {
 
     if (stale) {
       return result(
-        'Telegram 감시 확인 필요',
-        'telegram_watch_stale',
+        'Codex 응답 대기 · 감시 미확인',
+        '',
         lastHealthyAt
       );
     }
@@ -10111,7 +10287,7 @@ function ctbGetAutomationHealth(route, now, local) {
 
     if (status === 'awaiting_job') {
       return result(
-        'Codex Job 연결 대기 중',
+        'Codex Job 연결 대기 · 다음 RUN 전송 가능',
         '',
         lastHealthyAt
       );
@@ -10120,7 +10296,7 @@ function ctbGetAutomationHealth(route, now, local) {
     return result(
       status === 'collecting_result'
         ? '완료보고 수집 중'
-        : 'Codex 완료보고 대기 중',
+        : 'Codex 완료보고 대기 · 다음 RUN 전송 가능',
       '',
       lastHealthyAt
     );
@@ -12948,6 +13124,29 @@ function injectAIWidget() {
     }
   }
 
+  let ctbTabInitLastRetryAt = 0;
+
+  function ctbRetryGptTabInitialization() {
+    if (
+      SITE !== 'chatgpt' ||
+      ctbGptTabSettingsReady
+    ) return;
+
+    const now = Date.now();
+
+    if (now - ctbTabInitLastRetryAt < 5000) {
+      return;
+    }
+
+    ctbTabInitLastRetryAt = now;
+
+    if (ctbPanelSenderTabId <= 0) {
+      ctbResolvePanelSenderTabId();
+    } else {
+      ctbLoadGptTabSettings();
+    }
+  }
+
   function checkStreaming() {
     if (isCurrentPageAI) {
       var localStreaming = false;
@@ -12959,6 +13158,7 @@ function injectAIWidget() {
       updateStreamingState(localStreaming);
 
       if (SITE === 'chatgpt') {
+        ctbRetryGptTabInitialization();
         ctbCheckInitialAutoRun(localStreaming)
           .catch(function() {});
         ctbCheckGptRefresh().catch(function() {});
@@ -13639,6 +13839,12 @@ function injectTokenCounter() {
 // 메시지 리스너
 // ────────────────────────────────────────
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (msg.action === 'ctbAiTabListChanged') {
+    ctbRefreshLiveAiTabs();
+    sendResponse({ok: true});
+    return true;
+  }
+
   if (msg.action === 'ctbRestoreGptChain') {
     sendResponse(
       ctbRestoreGptChain(msg.route)
@@ -14059,12 +14265,46 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return true;
   }
   if (msg.action === 'getTelegramRouteContext') {
-    sendResponse(
-      telegram_getRouteContext()
-    );
+    const result = telegram_getRouteContext();
+    const legacyStageHints = {};
+
+    for (const token of (
+      Array.isArray(msg.legacyStageTokens)
+        ? msg.legacyStageTokens.slice(-50)
+        : []
+    )) {
+      if (
+        typeof token !== 'string' ||
+        !/^[a-zA-Z0-9-]{1,128}$/.test(token)
+      ) continue;
+
+      const stage = ctbReadLegacyPendingStage(token);
+      if (stage) legacyStageHints[token] = stage;
+    }
+
+    sendResponse({
+      ...result,
+      legacyStageHints
+    });
+
     return true;
   }
   if (msg.action === 'sendToTelegram') {
+    if (
+      SITE === 'telegram' &&
+      Array.isArray(msg.supersedes)
+    ) {
+      ctbSyncRegisteredCancelledRoutes(
+        msg.supersedes.map(token => ({
+          routingVersion:'061-8',
+          autoReturn:true,
+          token,
+          status:'cancelled',
+          phase:'latest_run_replaced'
+        }))
+      );
+    }
+
     const hasActiveReportProbe =
       Array.from(ctbReportProbes.values()).some(
         function(probe) {
@@ -14093,7 +14333,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
     if (probeRequested) {
       const registeredProbe = ctbRegisterReportProbe(
-        msg.ctbReturnToken
+        msg.ctbReturnToken,
+        msg.runStage || '',
+        msg.boundedOnly === true
       );
 
       if (!registeredProbe) {
@@ -14276,6 +14518,20 @@ if (SITE === 'telegram' || SITE) {
     injectAIWidget();
     injectTGWidget();
     injectTokenCounter();
+
+    window.addEventListener('pageshow', function() {
+      ctbRefreshLiveAiTabs();
+    });
+
+    document.addEventListener(
+      'visibilitychange',
+      function() {
+        if (document.visibilityState === 'visible') {
+          ctbRefreshLiveAiTabs();
+          syncBridgeTargetPickerVisibility();
+        }
+      }
+    );
 
     chrome.storage.local.get(
       [

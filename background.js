@@ -1662,55 +1662,56 @@ function ctbQueueReturnMutation(operation) {
 async function ctbRunAutoReturnWhenJobSlotReady(
   operation
 ) {
-  const deadline = Date.now() + 20000;
+  return ctbQueueReturnMutation(operation);
+}
 
-  while (true) {
-    const outcome = await ctbQueueReturnMutation(
-      async function() {
-        const routes = await ctbReadReturnRoutes();
+function ctbReadRunStage(text) {
+  return String(text || '')
+    .replace(/\r\n?/g, '\n')
+    .match(/^\/run[ \t]*\n[ \t\n]*\[(\d+-\d+)\]/)?.[1]
+    || '';
+}
 
-        const pendingJob = routes.some(
-          function(route) {
-            return (
-              ['sending', 'awaiting_job'].includes(
-                route.status
-              ) &&
-              Date.now() -
-                Number(route.createdAt || 0) <
-                12 * 60 * 60 * 1000
-            );
-          }
-        );
+function ctbUnlinkedJobRoute(route) {
+  return !route.jobId &&
+    [
+      'sending',
+      'awaiting_job',
+      'ambiguous',
+      'cancelled'
+    ].includes(route.status);
+}
 
-        if (pendingJob) {
-          return {
-            deferred: true
-          };
-        }
+function ctbJobLinkAllowed(route, routes, jobId, stage) {
+  const others = routes.filter(item =>
+    item.token !== route.token &&
+    item.telegramTabId === route.telegramTabId &&
+    (
+      !item.telegramChatKey ||
+      !route.telegramChatKey ||
+      item.telegramChatKey === route.telegramChatKey
+    )
+  );
 
-        return {
-          deferred: false,
-          result: await operation()
-        };
-      }
-    );
-
-    if (!outcome.deferred) {
-      return outcome.result;
-    }
-
-    if (Date.now() >= deadline) {
-      return {
-        ok: false,
-        error:
-          '이전 Telegram Job ID 등록을 확인하지 못했습니다. 잠시 후 다시 전송해주세요.'
-      };
-    }
-
-    await new Promise(function(resolve) {
-      setTimeout(resolve, 250);
-    });
+  if (others.some(item => item.jobId === jobId)) {
+    return false;
   }
+
+  if (route.runStage && route.runStage !== stage) {
+    return false;
+  }
+
+  const unresolved = others.filter(ctbUnlinkedJobRoute);
+
+  if (unresolved.length) {
+    if (!route.runStage || !stage) return false;
+
+    if (unresolved.some(item =>
+      !item.runStage || item.runStage === stage
+    )) return false;
+  }
+
+  return true;
 }
 
 function ctbReturnConversationUrl(value) {
@@ -1782,27 +1783,52 @@ async function ctbWriteReturnRoute(route) {
     ? data[CTB_RETURN_KEY]
     : [];
 
-  const retained = existing.filter(function(item) {
-    if (item?.routingVersion !== CTB_RETURN_VERSION) {
-      return true;
-    }
+  const newSending =
+    route.status === 'sending' &&
+    !existing.some(item => item.token === route.token);
 
-    if (item.token === route.token) {
-      return false;
-    }
+  const supersedes = new Set(
+    newSending ? route.supersedes || [] : []
+  );
 
-    // 동일 GPT 탭에서 다음 연속 작업으로 교체되는
-    // 이전 chain_dispatching 작업만 제외한다.
-    const supersededChain = (
-      route.status === 'sending' &&
-      item.sourceTabId === route.sourceTabId &&
-      item.status === 'chain_dispatching' &&
-      Number(item.chainCycle || 0) + 1 ===
-        Number(route.chainCycle || 0)
-    );
+  const retained = existing
+    .filter(item =>
+      item.routingVersion !== CTB_RETURN_VERSION ||
+      item.token !== route.token
+    )
+    .map(item => {
+      if (
+        !newSending ||
+        item.routingVersion !== CTB_RETURN_VERSION
+      ) return item;
 
-    return !supersededChain;
-  });
+      const hint = route.legacyStageHints?.[item.token];
+
+      const enriched =
+        !item.runStage &&
+        route.legacyStageTokens?.includes(item.token) &&
+        /^\d+-\d+$/.test(hint || '')
+          ? {...item, runStage: hint}
+          : item;
+
+      if (
+        supersedes.has(item.token) &&
+        item.sourceConversationUrl ===
+          route.sourceConversationUrl
+      ) {
+        return {
+          ...enriched,
+          status: 'cancelled',
+          phase: 'latest_run_replaced',
+          error: '',
+          diagnostic: '',
+          completedAt: Date.now(),
+          updatedAt: Number(route.updatedAt) - 1
+        };
+      }
+
+      return enriched;
+    });
 
   await chrome.storage.local.set({
     [CTB_RETURN_KEY]: [...retained, route]
@@ -2145,6 +2171,22 @@ async function ctbHandleReturnJob(message, sender) {
     return { ok: true };
   }
 
+  if (
+    !['sending', 'awaiting_job'].includes(route.status) ||
+    !ctbJobLinkAllowed(
+      route,
+      await ctbReadReturnRoutes(),
+      message.jobId,
+      message.runStage || ''
+    )
+  ) {
+    return {
+      ok: false,
+      ignored: true,
+      error: ''
+    };
+  }
+
   const updated = await ctbChangeReturnRoute(
     message.token,
     ['sending', 'awaiting_job'],
@@ -2187,6 +2229,7 @@ async function ctbHandleReturnReady(message, sender) {
     !!message.text.trim() &&
     message.text.length <= 250000;
   const legacyValid =
+    route.boundedOnly !== true &&
     message.beginSeen !== true &&
     candidateCount === 1 &&
     message.readyJobId === route.jobId;
@@ -2836,32 +2879,6 @@ async function ctbHandleInitialAutoRun(message, sender) {
     };
   }
 
-  const routes = await ctbReadReturnRoutes();
-
-  const conflict = routes.some(function(route) {
-    return (
-      (
-        route.sourceTabId === tab.id ||
-        route.sourceConversationUrl === url
-      ) &&
-      [
-        'sending',
-        'awaiting_job',
-        'awaiting_result',
-        'delivering',
-        'awaiting_gpt',
-        'chain_dispatching'
-      ].includes(route.status)
-    );
-  });
-
-  if (conflict) {
-    return {
-      ok: false,
-      error: '기존 자동회신 작업 진행 중'
-    };
-  }
-
   return handleAiToTelegram(
     tab.id,
     true,
@@ -3374,45 +3391,24 @@ async function handleAiToTelegramImpl(
       'chain_dispatching'
     ];
 
-    const conflictingRoute = previousRoutes.find(
-      function(previous) {
-        const active =
-          activeStatuses.includes(previous.status);
+    const supersedes = previousRoutes.filter(item =>
+      item.sourceConversationUrl === conversationUrl &&
+      activeStatuses.includes(item.status)
+    ).map(item => item.token);
 
-        const replacingClaimedChain = !!(
-          chainContext &&
-          previous.routeId === chainContext.routeId &&
-          previous.token === chainContext.token &&
-          previous.status === 'chain_dispatching'
-        );
-
-        const withinLimit =
-          Date.now() -
-          Number(previous.createdAt || 0) <
-          12 * 60 * 60 * 1000;
-
-        const sameSourceTab =
-          previous.sourceTabId === sourceAiTab.id;
-
-        const sameConversation =
-          previous.sourceConversationUrl === conversationUrl;
-
-        return (
-          active &&
-          !replacingClaimedChain &&
-          withinLimit &&
-          (sameSourceTab || sameConversation)
-        );
-      }
+    const boundedOnly = previousRoutes.some(item =>
+      item.telegramTabId === tgTab.id &&
+      (
+        activeStatuses.includes(item.status) ||
+        ctbUnlinkedJobRoute(item)
+      )
     );
 
-    if (conflictingRoute) {
-      return {
-        ok: false,
-        error:
-          '이전 GPT 자동회신 작업이 아직 진행 중입니다.'
-      };
-    }
+    const legacyStageTokens = previousRoutes.filter(item =>
+      item.telegramTabId === tgTab.id &&
+      ctbUnlinkedJobRoute(item) &&
+      !item.runStage
+    ).map(item => item.token).slice(-50);
 
     returnRoute = {
       routingVersion: CTB_RETURN_VERSION,
@@ -3428,6 +3424,10 @@ async function handleAiToTelegramImpl(
       createdAt: Date.now(),
       updatedAt: Date.now(),
       error: '',
+      runStage: ctbReadRunStage(aiRes.text),
+      supersedes,
+      boundedOnly,
+      legacyStageTokens,
       chainEnabled: true,
       chainCycle:
         Number(chainContext?.chainCycle || 0) + 1
@@ -3444,7 +3444,11 @@ async function handleAiToTelegramImpl(
       // 실제 전송 이전에만 연결을 확인한다.
       const connection = await sendToTab(
         tgTab.id,
-        {action: 'getTelegramRouteContext'}
+        {
+          action: 'getTelegramRouteContext',
+          legacyStageTokens:
+            returnRoute?.legacyStageTokens || []
+        }
       );
 
       if (!connection || typeof connection.chatKey !== 'string') {
@@ -3452,6 +3456,12 @@ async function handleAiToTelegramImpl(
           ok: false,
           error: 'Telegram 전송 준비 상태를 확인하지 못했습니다.'
         };
+      }
+
+      if (returnRoute) {
+        returnRoute.telegramChatKey = connection.chatKey;
+        returnRoute.legacyStageHints =
+          connection.legacyStageHints || {};
       }
     }
 
@@ -3506,7 +3516,10 @@ async function handleAiToTelegramImpl(
         action: 'sendToTelegram',
         text: aiRes.text,
         autoSend: !!autoSend,
-        ctbReturnToken: returnRoute?.token || ''
+        ctbReturnToken: returnRoute?.token || '',
+        runStage: returnRoute?.runStage || '',
+        boundedOnly: returnRoute?.boundedOnly === true,
+        supersedes: returnRoute?.supersedes || []
       }
     );
 
@@ -3826,6 +3839,37 @@ const BRIDGE_CONTENT_URL_PATTERNS = [
  'https://web.telegram.org/*'
 ];
 
+let ctbTabListRefreshTimer = null;
+
+function ctbScheduleTabListRefresh() {
+  if (ctbTabListRefreshTimer !== null) {
+    clearTimeout(ctbTabListRefreshTimer);
+  }
+
+  ctbTabListRefreshTimer = setTimeout(async function() {
+    ctbTabListRefreshTimer = null;
+
+    try {
+      const tabs = await chrome.tabs.query({
+        url: 'https://web.telegram.org/*'
+      });
+
+      await Promise.allSettled(
+        tabs.filter(tab =>
+          Number.isInteger(tab.id) &&
+          tab.discarded !== true
+        ).map(tab =>
+          chrome.tabs.sendMessage(
+            tab.id,
+            {action: 'ctbAiTabListChanged'},
+            {frameId: 0}
+          )
+        )
+      );
+    } catch {}
+  }, 350);
+}
+
 function isBridgeContentUrl(url) {
  if (!url) return false;
 
@@ -3883,11 +3927,61 @@ if (chrome.runtime && chrome.runtime.onStartup) {
 }
 
 if (chrome.tabs && chrome.tabs.onUpdated) {
- chrome.tabs.onUpdated.addListener(function(tabId, changeInfo, tab) {
- if (changeInfo && changeInfo.status === 'complete' && tab && isBridgeContentUrl(tab.url)) {
- injectBridgeContentIntoTab(tabId).catch(function() {});
- }
- });
+  chrome.tabs.onUpdated.addListener(
+    function(tabId, changeInfo, tab) {
+      if (!changeInfo || !tab) return;
+
+      if (
+        changeInfo.status === 'complete' &&
+        isBridgeContentUrl(tab.url)
+      ) {
+        injectBridgeContentIntoTab(tabId)
+          .catch(function() {});
+      }
+
+      if (
+        typeof changeInfo.url === 'string' ||
+        (
+          isAiSourceUrl(tab.url) &&
+          (
+            changeInfo.status === 'complete' ||
+            typeof changeInfo.title === 'string'
+          )
+        )
+      ) {
+        ctbScheduleTabListRefresh();
+      }
+    }
+  );
+
+  chrome.tabs.onCreated.addListener(function() {
+    ctbScheduleTabListRefresh();
+  });
+
+  chrome.tabs.onRemoved.addListener(function() {
+    ctbScheduleTabListRefresh();
+  });
+
+  chrome.tabs.onReplaced.addListener(function() {
+    ctbScheduleTabListRefresh();
+  });
+
+  chrome.tabs.onActivated.addListener(
+    async function(info) {
+      try {
+        const tab = await chrome.tabs.get(info.tabId);
+
+        if (
+          !isBridgeContentUrl(tab.url) ||
+          tab.discarded === true ||
+          tab.status !== 'complete'
+        ) return;
+
+        await injectBridgeContentIntoTab(tab.id);
+        ctbScheduleTabListRefresh();
+      } catch {}
+    }
+  );
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
