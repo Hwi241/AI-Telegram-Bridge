@@ -6,7 +6,7 @@ window.__AI_TELEGRAM_BRIDGE_CONTENT_LOADED__ = true;
 
 // content.js v5.0
 // Claude, ChatGPT, Gemini, Telegram 범용 지원
-const CTB_RUNTIME_BUILD = '077-2-test';
+const CTB_RUNTIME_BUILD = '078-7-test';
 
 console.log(
   '[CTB] content runtime ' +
@@ -51,7 +51,10 @@ const CTB_DIAG_CODES = {
   ],
   job: [
     'unmatched','multiple','ignored',
-    'confirmed','failed'
+    'confirmed','failed',
+    'duplicate_job','stage_mismatch',
+    'missing_stage','legacy_stage_unknown',
+    'same_stage_pending','route_inactive'
   ],
   delivery: ['ok','failed','runtime_error'],
   confirmation: [
@@ -1650,6 +1653,67 @@ function ctbGptPostedInlineMatches(entry, expectedText) {
   return false;
 }
 
+function ctbReadAutoReturnInputState(url) {
+  if (
+    SITE !== 'chatgpt' ||
+    normalizeAutoReturnConversationUrl(location.href) !== url
+  ) return {state:'target'};
+
+  if (chatgpt_pasteInput.__busy) {
+    return {state:'busy'};
+  }
+
+  const input = chatgpt_getInputEl();
+
+  if (!input) return {state:'missing'};
+
+  if (
+    chatgpt_normalizeComposerText(
+      getContentEditablePlainText(input)
+    ).trim()
+  ) return {state:'draft'};
+
+  const attachments = chatgpt_getAttachmentState(input);
+
+  if (attachments.count || attachments.busy) {
+    return {state:'attachment'};
+  }
+
+  if (chatgpt_isStreaming()) {
+    return {state:'streaming'};
+  }
+
+  return {state:'ready',input};
+}
+
+async function ctbWaitForAutoReturnInput(url) {
+  const baseline = ctbGetGptUserTurnSnapshot();
+
+  for (let attempt = 0; attempt <= 10; attempt++) {
+    if (attempt > 0) {
+      const current = ctbGetGptUserTurnSnapshot();
+
+      if (
+        !baseline?.last?.key ||
+        !ctbGptSameUserTurn(baseline.last,current?.last) ||
+        baseline.entries?.length !== current?.entries?.length
+      ) return {state:'target'};
+    }
+
+    const result = ctbReadAutoReturnInputState(url);
+
+    if (
+      !['missing','streaming'].includes(result.state) ||
+      attempt === 10 ||
+      !baseline?.last?.key
+    ) return result;
+
+    await sleep(400);
+  }
+
+  return {state:'missing'};
+}
+
 async function ctbWaitForPrePasteTarget(
   readTarget,
   isAllowed
@@ -2359,6 +2423,32 @@ function ctbGptRefreshDomReady() {
   );
 }
 
+let ctbRefreshIdleSince = null;
+
+function ctbTrackRefreshIdle(streaming, now = Date.now()) {
+  if (streaming !== false) {
+    ctbRefreshIdleSince = null;
+    return false;
+  }
+
+  if (
+    ctbRefreshIdleSince === null ||
+    now < ctbRefreshIdleSince
+  ) {
+    ctbRefreshIdleSince = now;
+  }
+
+  return now - ctbRefreshIdleSince >= 10000;
+}
+
+function ctbRefreshGenerationSafe() {
+  try {
+    return ctbTrackRefreshIdle(chatgpt_isStreaming());
+  } catch {
+    return ctbTrackRefreshIdle(true);
+  }
+}
+
 function ctbGptRefreshComposerSafe() {
   if (!ctbGptRefreshDomReady()) return false;
 
@@ -2383,7 +2473,7 @@ function ctbGptRefreshComposerSafe() {
   }
 
   return (
-    !chatgpt_isStreaming() &&
+    ctbRefreshGenerationSafe() &&
     !chatgpt_pasteInput.__busy &&
     chatgpt_normalizeComposerText(
       getContentEditablePlainText(input)
@@ -4704,9 +4794,12 @@ function ctbRenderReportJobList() {
 
 function ctbReadRunStage(text) {
   return String(text || '')
-    .replace(/\r\n?/g, '\n')
-    .match(/^\/run[ \t]*\n[ \t\n]*\[(\d+-\d+)\]/)?.[1]
-    || '';
+    .replace(/\r\n?/g,'\n')
+    .replace(/\u200b/g,'')
+    .replace(/^\ufeff/,'')
+    .match(
+      /^[ \t]*\/run[ \t]*\n[ \t\n]*\[(\d+-\d+)\]/
+    )?.[1] || '';
 }
 
 function ctbReadJobStage(text) {
@@ -4985,6 +5078,82 @@ function ctbPendingJobAfterAnchor(entries,anchor) {
   return job;
 }
 
+function ctbReadCancelledJobHint(token) {
+  try {
+    const anchor = JSON.parse(
+      sessionStorage.getItem(
+        ctbPendingJobStorageKey(token)
+      ) || 'null'
+    );
+
+    const chatKey = telegram_getCurrentChatKey();
+
+    if (
+      anchor?.version !== 1 ||
+      !chatKey ||
+      anchor.chatKey !== chatKey ||
+      !Number.isFinite(anchor.savedAt) ||
+      Date.now() < anchor.savedAt ||
+      Date.now()-anchor.savedAt >= 43200000
+    ) return null;
+
+    const root = telegram_findMessageRoot();
+    if (!root) return null;
+
+    const entries = Array.from(
+      root.querySelectorAll('.bubble')
+    ).map(bubble =>
+      telegram_cacheBubbleDescriptor(
+        bubble,
+        telegram_cacheIsOutgoingBubble(bubble)
+          ? 'out' : 'in'
+      )
+    );
+
+    const indexes = entries.map((entry,i) =>
+      entry.key === anchor.key &&
+      entry.order === anchor.order ? i : -1
+    ).filter(i => i >= 0);
+
+    if (indexes.length !== 1) return null;
+
+    const start = indexes[0];
+
+    const nextOutgoing = entries.findIndex(
+      (entry,i) =>
+        i > start &&
+        entry.key.startsWith('out:')
+    );
+
+    const segment = entries.slice(
+      start,
+      nextOutgoing >= 0
+        ? nextOutgoing : entries.length
+    );
+
+    const job = ctbPendingJobAfterAnchor(
+      segment,anchor
+    );
+
+    if (!job) return null;
+
+    return {
+      jobId:job.jobId,
+      jobStage:job.runStage || '',
+      sourceStage:
+        ctbReadLegacyPendingStage(token),
+      outgoingOrder:anchor.order,
+      recoveryAnchor:{
+        chatKey,
+        key:job.key,
+        order:job.order
+      }
+    };
+  } catch {
+    return null;
+  }
+}
+
 const ctbPendingJobRecoveryRequests = new Set();
 
 function ctbRestorePendingTelegramJob(token) {
@@ -5126,7 +5295,8 @@ function ctbRegisterReportProbe(
 const ctbReportDispatchState = {
   ownerJobId: '',
   blockedJobId: '',
-  knownJobIds: new Set()
+  knownJobIds: new Set(),
+  rejectedJobIds:new Set()
 };
 
 function ctbReportDispatchFail(probes, reason) {
@@ -5190,7 +5360,8 @@ function ctbObserveRegisteredReportProbes(descriptor) {
     }
 
     if (
-      ctbReportDispatchState.knownJobIds.has(jobId)
+      ctbReportDispatchState.knownJobIds.has(jobId) ||
+      ctbReportDispatchState.rejectedJobIds.has(jobId)
     ) {
       return;
     }
@@ -5223,19 +5394,6 @@ function ctbObserveRegisteredReportProbes(descriptor) {
       descriptor,
       pending[0]
     );
-
-    if (pending[0].jobId === jobId) {
-      const history =
-        ctbReportDispatchState.knownJobIds;
-
-      history.add(jobId);
-
-      if (history.size > 100) {
-        history.delete(
-          history.values().next().value
-        );
-      }
-    }
 
     return;
   }
@@ -6239,7 +6397,30 @@ function ctbReportProbeObserve(
                 : 'failed'
           );
 
+          if (
+            !probe.active ||
+            probe.status === 'cancelled' ||
+            probe.routeToken !== requestedRouteToken ||
+            probe.jobId !== nextJobId
+          ) return;
+
           if (result?.ignored === true) {
+            const rejected =
+              ctbReportDispatchState.rejectedJobIds;
+
+            rejected.add(nextJobId);
+
+            if (rejected.size > 100) {
+              rejected.delete(
+                rejected.values().next().value
+              );
+            }
+
+            ctbDiagEvent(
+              'job',
+              result.reason || 'ignored'
+            );
+
             probe.jobId = '';
             probe.jobConfirmed = false;
             probe.status = 'waiting_job';
@@ -6257,15 +6438,6 @@ function ctbReportProbeObserve(
           }
 
           if (
-            probe.status === 'cancelled' ||
-            probe.routeToken !==
-              requestedRouteToken ||
-            probe.jobId !== nextJobId
-          ) {
-            return;
-          }
-
-          if (
             runtimeError ||
             result?.ok !== true
           ) {
@@ -6279,6 +6451,17 @@ function ctbReportProbeObserve(
           }
 
           probe.jobConfirmed = true;
+
+          const history =
+            ctbReportDispatchState.knownJobIds;
+
+          history.add(nextJobId);
+
+          if (history.size > 100) {
+            history.delete(
+              history.values().next().value
+            );
+          }
         });
       }
 
@@ -13727,8 +13910,14 @@ function injectAIWidget() {
       var localStreaming = false;
       try {
         localStreaming = isStreaming();
+        if (SITE === 'chatgpt') {
+          ctbTrackRefreshIdle(localStreaming);
+        }
       } catch (e) {
         localStreaming = false;
+        if (SITE === 'chatgpt') {
+          ctbTrackRefreshIdle(true);
+        }
       }
       updateStreamingState(localStreaming);
 
@@ -14415,7 +14604,104 @@ function injectTokenCounter() {
 // ────────────────────────────────────────
 // 메시지 리스너
 // ────────────────────────────────────────
+const ctbJobSlotDocumentId = crypto.randomUUID();
+const ctbJobSlotTurnIds = new WeakMap();
+let ctbJobSlotTurnSequence = 0;
+
+function ctbBuildJobSlotSnapshot(kind,userKey) {
+  if (SITE === 'telegram' || isStreaming()) return null;
+
+  let text = '';
+  let turnId = '';
+  let latestUserKey = '';
+
+  if (SITE === 'chatgpt') {
+    const context = chatgpt_getLatestAssistantContext();
+    const turn = context?.turn;
+
+    if (!turn?.isConnected) return null;
+
+    turnId = turn.getAttribute('data-turn-key') || '';
+
+    if (!turnId) {
+      if (!ctbJobSlotTurnIds.has(turn)) {
+        ctbJobSlotTurnIds.set(turn,++ctbJobSlotTurnSequence);
+      }
+      turnId = 'dom:' + ctbJobSlotTurnIds.get(turn);
+    }
+
+    latestUserKey =
+      ctbGetGptUserTurnSnapshot()?.last?.key || '';
+
+    if (kind === 'chain') {
+      text = ctbChainFindNewRunBox()?.text || '';
+    } else if (kind === 'initial') {
+      if (ctbChainWatcher.active) return null;
+      text = ctbChainFindNewRunBox(userKey)?.text || '';
+    } else {
+      text = getResponse() || '';
+    }
+  } else {
+    if (kind !== 'manual') return null;
+    text = getResponse() || '';
+  }
+
+  if (typeof text !== 'string' || !text.trim()) return null;
+  if (kind !== 'manual' && !ctbChainIsRunInstruction(text)) {
+    return null;
+  }
+
+  return {
+    documentId:ctbJobSlotDocumentId,
+    turnId,
+    latestUserKey,
+    mode:kind === 'manual' ? copyMode : 'strict',
+    text,
+    sourceUrl:location.href
+  };
+}
+
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (msg.action === 'ctbJobSlotSnapshot') {
+    sendResponse({
+      snapshot:ctbBuildJobSlotSnapshot(
+        msg.kind,
+        msg.userKey || ''
+      )
+    });
+    return true;
+  }
+
+  if (msg.action === 'ctbJobSlotNotice') {
+    if (msg.documentId !== ctbJobSlotDocumentId) {
+      sendResponse({ok:false});
+      return true;
+    }
+
+    const panel = document.getElementById('ctb-ai-panel');
+    let el = panel?.querySelector('#ctb-job-slot-notice');
+
+    if (msg.waiting === true) {
+      if (!el && panel) {
+        el = document.createElement('div');
+        el.id = 'ctb-job-slot-notice';
+        el.style.cssText =
+          'font-size:10px;color:#a5b4fc;' +
+          'margin-top:4px;line-height:1.35;';
+        panel.querySelector('#ctb-body')?.appendChild(el);
+      }
+
+      if (el) {
+        el.dataset.requestId = msg.requestId;
+        el.textContent = '⏳ 이전 RUN의 Job 등록 완료 대기';
+      }
+    } else if (el?.dataset.requestId === msg.requestId) {
+      el.remove();
+    }
+
+    sendResponse({ok:true});
+    return true;
+  }
   if (msg.action === 'ctbGetErrorReport') {
     if (SITE === 'chatgpt') {
       try {
@@ -14765,73 +15051,28 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         };
       }
 
-      const input =
-        await ctbWaitForPrePasteTarget(
-          chatgpt_getInputEl,
-          function() {
-            return (
-              SITE === 'chatgpt' &&
-              normalizeAutoReturnConversationUrl(location.href) ===
-                msg.conversationUrl &&
-              !chatgpt_pasteInput.__busy &&
-              !chatgpt_isStreaming()
-            );
-          }
-        );
+      const readiness = await ctbWaitForAutoReturnInput(
+        msg.conversationUrl
+      );
 
-      if (!input) {
-        return {
-          ok: false,
-          phase: 'gpt_input_failed',
-          error: 'ChatGPT 입력창 없음'
+      if (readiness.state !== 'ready') {
+        const errors = {
+          target:'GPT 원본 대화 또는 사용자 메시지 변경',
+          busy:'ChatGPT 기존 전송 진행 중',
+          missing:'ChatGPT 입력창 없음',
+          draft:'작성 중인 ChatGPT 입력 내용이 있어 자동전송 차단',
+          streaming:'ChatGPT가 현재 답변 중이어서 자동전송 차단',
+          attachment:'기존 ChatGPT 첨부파일 또는 업로드 작업이 있어 자동전송 차단'
         };
-      }
 
-      if (
-        normalizeAutoReturnConversationUrl(location.href) !==
-          msg.conversationUrl ||
-        chatgpt_pasteInput.__busy
-      ) {
         return {
-          ok: false,
-          sent: false,
-          phase: 'gpt_target_failed',
-          error: 'GPT 전송 준비 상태가 변경되었습니다.'
-        };
-      }
-
-      const existingText =
-        chatgpt_normalizeComposerText(
-          getContentEditablePlainText(input)
-        ).trim();
-
-      if (existingText) {
-        return {
-          ok: false,
-          phase: 'gpt_input_failed',
-          error: '작성 중인 ChatGPT 입력 내용이 있어 자동전송 차단'
-        };
-      }
-
-      if (chatgpt_isStreaming()) {
-        return {
-          ok: false,
-          phase: 'gpt_input_failed',
-          error: 'ChatGPT가 현재 답변 중이어서 자동전송 차단'
-        };
-      }
-
-      const attachments =
-        chatgpt_getAttachmentState(input);
-
-      if (
-        attachments.count > 0 ||
-        attachments.busy
-      ) {
-        return {
-          ok: false,
-          phase: 'gpt_input_failed',
-          error: '기존 ChatGPT 첨부파일 또는 업로드 작업이 있어 자동전송 차단'
+          ok:false,
+          sent:false,
+          sendAttempted:false,
+          phase:readiness.state === 'target'
+            ? 'gpt_target_failed'
+            : 'gpt_input_failed',
+          error:errors[readiness.state] || '입력창 준비 실패'
         };
       }
 
@@ -14912,6 +15153,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.action === 'getTelegramRouteContext') {
     const result = telegram_getRouteContext();
     const legacyStageHints = {};
+    const legacyJobHints = {};
 
     for (const token of (
       Array.isArray(msg.legacyStageTokens)
@@ -14925,11 +15167,15 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
       const stage = ctbReadLegacyPendingStage(token);
       if (stage) legacyStageHints[token] = stage;
+
+      const hint = ctbReadCancelledJobHint(token);
+      if (hint) legacyJobHints[token] = hint;
     }
 
     sendResponse({
       ...result,
-      legacyStageHints
+      legacyStageHints,
+      legacyJobHints
     });
 
     return true;

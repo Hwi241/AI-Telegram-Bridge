@@ -495,6 +495,11 @@ function ctbReportErrorCategory(error) {
   if (!text) return '';
 
   const rules = [
+    [/입력창 없음/,'composer_missing'],
+    [/작성 중인 ChatGPT 입력 내용/,'composer_draft'],
+    [/현재 답변 중/,'composer_streaming'],
+    [/첨부파일 또는 업로드/,'composer_attachment'],
+    [/기존 전송 진행 중/,'composer_busy'],
     [/중복|이미 전송/,'duplicate'],
     [/코드박스|복사|clipboard/i,'copy'],
     [/원문|실행 지침 형식/,'instruction'],
@@ -585,7 +590,7 @@ function ctbInitErrorReport() {
       ).slice(0,40).map(route => ({
         sourceTabId:route.sourceTabId,
         telegramTabId:route.telegramTabId,
-        stage:/^d+-d+$/.test(route.runStage || '')
+        stage:/^\d+-\d+$/.test(route.runStage || '')
           ? route.runStage : '',
         status:route.status,
         phase:route.phase,
@@ -594,6 +599,8 @@ function ctbInitErrorReport() {
         hasJob:!!route.jobId,
         recovery:!!route.recoveryUserKey,
         bounded:!!route.boundedOnly,
+        cancelledJobReconciled:
+          route.cancelledJobReconciled === true,
         cycle:route.chainCycle,
         createdAt:route.createdAt,
         updatedAt:route.updatedAt,
