@@ -1944,12 +1944,17 @@ function ctbCanRestoreTelegramRoute(route, routes) {
   );
 }
 
-async function ctbHandleReturnWatchAlarm() {
+async function ctbHandleReturnWatchAlarm(
+  onlyToken = ''
+) {
   const allRoutes = await ctbReadReturnRoutes();
 
   const routes = allRoutes.filter(function(route) {
-    return CTB_AUTO_RETURN_WATCH_STATUSES.has(
-      route.status
+    return (
+      CTB_AUTO_RETURN_WATCH_STATUSES.has(
+        route.status
+      ) &&
+      (!onlyToken || route.token === onlyToken)
     );
   });
 
@@ -2358,6 +2363,222 @@ async function ctbHandleReturnReady(message, sender) {
   } finally {
     ctbReturnDeliveryBusy = false;
   }
+}
+
+function ctbPanelLatestRoutes(
+  routes,tabId,url,chatKey
+) {
+  const gptUrl = ctbReturnConversationUrl(url);
+
+  const related = routes.filter(route =>
+    gptUrl
+      ? route.sourceTabId === tabId &&
+        route.sourceConversationUrl === gptUrl
+      : isTelegramDestinationUrl(url) &&
+        !!chatKey &&
+        route.telegramTabId === tabId &&
+        route.telegramChatKey === chatKey
+  ).sort((a,b) =>
+    Number(b.createdAt || 0) -
+    Number(a.createdAt || 0)
+  );
+
+  const seen = new Set();
+
+  return related.filter(route => {
+    const key = route.sourceConversationUrl;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+async function ctbRecoverPanelAutomation(
+  message,sender
+) {
+  const tabId = sender?.tab?.id;
+  const url = sender?.tab?.url || '';
+
+  if (
+    !Number.isInteger(tabId) ||
+    sender.frameId !== 0 ||
+    (
+      !ctbReturnConversationUrl(url) &&
+      !isTelegramDestinationUrl(url)
+    )
+  ) return {ok:false,state:'invalid'};
+
+  const related = ctbPanelLatestRoutes(
+    await ctbReadReturnRoutes(),
+    tabId,url,message.chatKey || ''
+  );
+
+  if (!related.length) {
+    return {ok:true,state:'idle'};
+  }
+
+  let recovered = 0;
+  let waiting = 0;
+  let issues = 0;
+
+  for (const route of related) {
+    if (
+      route.status === 'ambiguous' ||
+      route.status === 'delivery_failed'
+    ) {
+      issues++;
+      continue;
+    }
+
+    if (route.status === 'awaiting_gpt') {
+      try {
+        const tab = await chrome.tabs.get(
+          route.sourceTabId
+        );
+
+        if (
+          tab.discarded ||
+          tab.status !== 'complete' ||
+          ctbReturnConversationUrl(tab.url) !==
+            route.sourceConversationUrl
+        ) {
+          waiting++;
+          continue;
+        }
+
+        await injectBridgeContentIntoTab(tab.id);
+
+        if (await ctbTryRestoreGptChain(route)) {
+          recovered++;
+        } else {
+          waiting++;
+        }
+      } catch {
+        waiting++;
+      }
+
+      continue;
+    }
+
+    if (
+      ['awaiting_job','awaiting_result']
+        .includes(route.status)
+    ) {
+      try {
+        const tab = await chrome.tabs.get(
+          route.telegramTabId
+        );
+
+        if (
+          tab.discarded ||
+          tab.status !== 'complete' ||
+          !isTelegramDestinationUrl(tab.url)
+        ) {
+          waiting++;
+          continue;
+        }
+
+        await injectBridgeContentIntoTab(tab.id);
+
+        await ctbHandleReturnWatchAlarm(
+          route.token
+        );
+
+        const current = await ctbReadReturnRoute(
+          route.token
+        );
+
+        if (current?.phase === 'telegram_watch_ok') {
+          recovered++;
+        } else {
+          waiting++;
+        }
+      } catch {
+        waiting++;
+      }
+
+      continue;
+    }
+
+    if (
+      ['sending','delivering','chain_dispatching']
+        .includes(route.status)
+    ) {
+      waiting++;
+    }
+  }
+
+  const route = related[0];
+
+  return {
+    ok:true,
+    state:issues
+      ? 'review'
+      : waiting
+        ? 'waiting'
+        : recovered
+          ? 'recovered'
+          : 'idle',
+
+    acknowledge:
+      !!ctbReturnConversationUrl(url) &&
+      related.length === 1 &&
+      !!route.jobId &&
+      (
+        (
+          route.status === 'ambiguous' &&
+          route.phase === 'gpt_send_unconfirmed'
+        ) ||
+        route.status === 'delivery_failed'
+      ),
+
+    routeId:route.routeId,
+    updatedAt:route.updatedAt
+  };
+}
+
+async function ctbAcknowledgePanelError(
+  message,sender
+) {
+  const url = sender?.tab?.url || '';
+
+  if (
+    sender.frameId !== 0 ||
+    !ctbReturnConversationUrl(url)
+  ) return {ok:false};
+
+  const [route] = ctbPanelLatestRoutes(
+    await ctbReadReturnRoutes(),
+    sender.tab.id,url,''
+  );
+
+  if (
+    !route ||
+    route.routeId !== message.routeId ||
+    route.updatedAt !== message.updatedAt ||
+    !route.jobId ||
+    !(
+      (
+        route.status === 'ambiguous' &&
+        route.phase === 'gpt_send_unconfirmed'
+      ) ||
+      route.status === 'delivery_failed'
+    )
+  ) return {ok:false};
+
+  const updated = await ctbChangeReturnRoute(
+    route.token,
+    [route.status],
+    {
+      status:'cancelled',
+      phase:'panel_error_acknowledged',
+      error:'',
+      diagnostic:'',
+      completedAt:Date.now()
+    }
+  );
+
+  return {ok:!!updated};
 }
 
 async function ctbHandleReturnCancel(message, sender) {
@@ -4082,6 +4303,21 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           error: error?.message || String(error)
         });
       });
+
+    return true;
+  }
+
+  if (
+    msg.action === 'ctbRecoverPanelAutomation' ||
+    msg.action === 'ctbAcknowledgePanelError'
+  ) {
+    ctbQueueReturnMutation(() =>
+      msg.action === 'ctbRecoverPanelAutomation'
+        ? ctbRecoverPanelAutomation(msg,sender)
+        : ctbAcknowledgePanelError(msg,sender)
+    ).then(sendResponse).catch(() =>
+      sendResponse({ok:false})
+    );
 
     return true;
   }

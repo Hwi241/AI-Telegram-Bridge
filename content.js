@@ -6,7 +6,7 @@ window.__AI_TELEGRAM_BRIDGE_CONTENT_LOADED__ = true;
 
 // content.js v5.0
 // Claude, ChatGPT, Gemini, Telegram 범용 지원
-const CTB_RUNTIME_BUILD = '075-6-test';
+const CTB_RUNTIME_BUILD = '076-3-test';
 
 console.log(
   '[CTB] content runtime ' +
@@ -53,10 +53,19 @@ const CTB_DIAG_CODES = {
     'unmatched','multiple','ignored',
     'confirmed','failed'
   ],
-  delivery: ['ok','failed','runtime_error']
+  delivery: ['ok','failed','runtime_error'],
+  confirmation: [
+    'ok',
+    'conversation_changed',
+    'new_post_unconfirmed',
+    'body_mismatch',
+    'composer_unconfirmed',
+    'exception'
+  ]
 };
 
 let ctbDiagScan = {};
+let ctbDiagConfirmation = null;
 
 function ctbDiagRead() {
   try {
@@ -1482,6 +1491,57 @@ function ctbFindNewGptUserTurn(before,after) {
   return null;
 }
 
+function ctbFindConfirmedGptPost(
+  baseline,
+  current,
+  expectedText,
+  transferMode
+) {
+  const strict =
+    ctbFindNewGptUserTurn(baseline,current);
+
+  if (strict) return strict;
+
+  // 본문을 직접 확인할 수 없는 첨부파일은
+  // 기존 신규 메시지 검증 방식 유지.
+  if (transferMode !== 'inline') return null;
+
+  const latest = current?.last;
+
+  if (
+    !latest?.key ||
+    !latest.turn?.isConnected ||
+    (baseline?.entries || []).some(item =>
+      ctbGptSameUserTurn(item,latest)
+    ) ||
+    !ctbGptPostedInlineMatches(
+      latest,expectedText
+    )
+  ) return null;
+
+  const previousAssistant =
+    baseline?.assistantAnchor;
+
+  if (
+    !previousAssistant?.isConnected ||
+    previousAssistant === latest.turn ||
+    previousAssistant.contains(latest.turn) ||
+    latest.turn.contains(previousAssistant)
+  ) return null;
+
+  const position =
+    previousAssistant.compareDocumentPosition(
+      latest.turn
+    );
+
+  if (
+    position & Node.DOCUMENT_POSITION_DISCONNECTED ||
+    !(position & Node.DOCUMENT_POSITION_FOLLOWING)
+  ) return null;
+
+  return latest;
+}
+
 function ctbGptPostedInlineMatchesLegacy(entry, expectedText) {
   const message = entry?.message;
 
@@ -1505,54 +1565,68 @@ function ctbGptPostedInlineMatchesLegacy(entry, expectedText) {
   });
 }
 
-function ctbGptPostedInlineMatches(entry,expectedText) {
+function ctbGptPostedInlineMatches(entry, expectedText) {
   if (
     ctbGptPostedInlineMatchesLegacy(
-      entry,expectedText
+      entry, expectedText
     )
-  ) {
-    return true;
-  }
-
-  const root = entry?.message || entry?.turn;
-
-  if (!root?.isConnected) return false;
+  ) return true;
 
   const expected =
     chatgpt_normalizeComposerText(expectedText);
 
-  if (!expected) return false;
+  const comparable =
+    chatgpt_getComparableText(expected);
 
-  const bodies = Array.from(
-    root.querySelectorAll(
-      '.whitespace-pre-wrap,' +
-      '[data-testid="user-message"]'
-    )
-  ).filter(node =>
-    !node.closest('[hidden],[aria-hidden="true"],[inert]')
-  );
+  if (!comparable) return false;
 
-  const outerBodies = bodies.filter(node =>
-    !bodies.some(other =>
-      other !== node && other.contains(node)
-    )
-  );
+  const roots = Array.from(new Set([
+    entry?.message,
+    entry?.turn
+  ])).filter(root => root?.isConnected);
 
-  const candidate =
-    outerBodies.length === 1
-      ? outerBodies[0]
-      : outerBodies.length === 0
-        ? root : null;
+  const selector =
+    '[data-markdown-text-style="user-message"],' +
+    '.whitespace-pre-wrap,' +
+    '[data-testid="user-message"]';
 
-  if (!candidate) return false;
+  for (const root of roots) {
+    const bodies = Array.from(
+      root.querySelectorAll(selector)
+    ).filter(node =>
+      !node.closest(
+        '[hidden],[aria-hidden="true"],[inert]'
+      )
+    );
 
-  return [
-    candidate.innerText,
-    candidate.textContent
-  ].some(value =>
-    typeof value === 'string' &&
-    chatgpt_normalizeComposerText(value) === expected
-  );
+    const outer = bodies.filter(node =>
+      !bodies.some(other =>
+        other !== node && other.contains(node)
+      )
+    );
+
+    const candidates = outer.length === 1
+      ? [outer[0],root]
+      : [root];
+
+    for (const body of candidates) {
+      const values = [
+        body.innerText,
+        body.textContent,
+        chatgpt_readCodeNodeText(body)
+      ];
+
+      if (values.some(value =>
+        typeof value === 'string' &&
+        (
+          chatgpt_normalizeComposerText(value) === expected ||
+          chatgpt_getComparableText(value) === comparable
+        )
+      )) return true;
+    }
+  }
+
+  return false;
 }
 
 async function ctbWaitForPrePasteTarget(
@@ -1575,98 +1649,193 @@ async function ctbWaitForPrePasteTarget(
   return null;
 }
 
+function ctbInlineClickEvidenceAllowed(
+  mode,verified,baseline,strict,posted,empty
+) {
+  return (
+    mode === 'inline' &&
+    verified === true &&
+    !!baseline?.last?.key &&
+    !!strict?.key &&
+    strict === posted &&
+    strict.turn?.isConnected === true &&
+    empty === true
+  );
+}
+
 async function ctbConfirmGptAutoReturnSend(
   baseline,
   expectedText,
   conversationUrl,
   transferMode,
-  onConfirmed
+  onConfirmed,
+  readClickEvidence = () => false
 ) {
   const deadline = Date.now() + 30000;
-  let diagnosticCurrent = null;
-  let diagnosticPosted = null;
-  let diagnosticInput = null;
-  let diagnosticAttachment = null;
-  let diagnosticEmpty = false;
+
+  const diag = {
+    at:Date.now(),
+    mode:transferMode === 'attachment'
+      ? 'attachment' : 'inline',
+    baselineCount:baseline?.entries?.length || 0,
+    currentCount:0,
+    latestKey:false,
+    inputPresent:false,
+    composerEmpty:false,
+    attachmentCount:0,
+    attachmentBusy:false,
+    strictPost:false,
+    confirmedPost:false,
+    bodyMatched:false,
+    assistantAfter:false,
+    verifiedInlineClick:false,
+    acceptedByClickEvidence:false,
+    outcome:'pending'
+  };
+
+  const finish = outcome => {
+    diag.outcome = outcome;
+    ctbDiagConfirmation = {...diag};
+    ctbDiagEvent('confirmation',outcome);
+    return outcome === 'ok';
+  };
 
   while (Date.now() < deadline) {
     if (
-      normalizeAutoReturnConversationUrl(location.href) !==
-        conversationUrl
+      normalizeAutoReturnConversationUrl(
+        location.href
+      ) !== conversationUrl
     ) {
-      return false;
+      return finish('conversation_changed');
     }
 
     const input = chatgpt_getInputEl();
-    diagnosticInput = input;
 
-    if (input) {
-      const attachment =
-        chatgpt_getAttachmentState(input);
-      diagnosticAttachment = attachment;
+    const attachment = input
+      ? chatgpt_getAttachmentState(input)
+      : {count:0,busy:false};
 
-      const empty =
-        chatgpt_normalizeComposerText(
-          getContentEditablePlainText(input)
-        ) === '' &&
-        attachment.count === 0 &&
-        !attachment.busy;
-      diagnosticEmpty = empty;
+    const empty = !!input &&
+      chatgpt_normalizeComposerText(
+        getContentEditablePlainText(input)
+      ) === '' &&
+      attachment.count === 0 &&
+      !attachment.busy;
 
-      const current = ctbGetGptUserTurnSnapshot();
-      diagnosticCurrent = current;
+    const current = ctbGetGptUserTurnSnapshot();
 
-      const posted = ctbFindNewGptUserTurn(
+    const strict =
+      ctbFindNewGptUserTurn(baseline,current);
+
+    const posted = ctbFindConfirmedGptPost(
+      baseline,
+      current,
+      expectedText,
+      transferMode
+    );
+
+    const matched = !!posted && (
+      transferMode === 'attachment' ||
+      (
+        transferMode === 'inline' &&
+        ctbGptPostedInlineMatches(
+          posted,expectedText
+        )
+      )
+    );
+
+    const context =
+      chatgpt_getLatestAssistantContext();
+
+    const assistant =
+      context?.message ||
+      context?.assistant ||
+      context?.turn;
+
+    let assistantAfter = false;
+
+    if (
+      posted?.turn?.isConnected &&
+      assistant?.isConnected &&
+      posted.turn !== assistant &&
+      !posted.turn.contains(assistant) &&
+      !assistant.contains(posted.turn)
+    ) {
+      const position =
+        posted.turn.compareDocumentPosition(assistant);
+
+      assistantAfter =
+        !(position & Node.DOCUMENT_POSITION_DISCONNECTED) &&
+        !!(position & Node.DOCUMENT_POSITION_FOLLOWING);
+    }
+
+    const verifiedInlineClick =
+      readClickEvidence() === true;
+
+    const acceptedByClickEvidence =
+      ctbInlineClickEvidenceAllowed(
+        transferMode,
+        verifiedInlineClick,
         baseline,
-        current
+        strict,
+        posted,
+        empty
       );
-      diagnosticPosted = posted;
 
-      if (
-        empty &&
-        posted &&
+    Object.assign(diag,{
+      at:Date.now(),
+      currentCount:current?.entries?.length || 0,
+      latestKey:!!current?.last?.key,
+      inputPresent:!!input,
+      composerEmpty:empty,
+      attachmentCount:attachment.count,
+      attachmentBusy:attachment.busy,
+      strictPost:!!strict,
+      confirmedPost:!!posted,
+      bodyMatched:matched,
+      assistantAfter,
+      verifiedInlineClick,
+      acceptedByClickEvidence
+    });
+
+    ctbDiagConfirmation = {...diag};
+
+    // 첨부파일 전송의 기존 확인 조건 유지.
+    // 인라인은 정확한 신규 본문과 후속 GPT 응답이
+    // 확인된 경우 입력창 초기화 지연에 의존하지 않음.
+    if (
+      posted &&
+      (
+        acceptedByClickEvidence ||
         (
-          transferMode === 'attachment' ||
+          matched &&
           (
-            transferMode === 'inline' &&
-            ctbGptPostedInlineMatches(
-              posted,
-              expectedText
+            empty ||
+            (
+              transferMode === 'inline' &&
+              assistantAfter
             )
           )
         )
-      ) {
-        if (typeof onConfirmed === 'function') {
-          onConfirmed(posted);
-        }
-
-        return true;
+      )
+    ) {
+      if (typeof onConfirmed === 'function') {
+        onConfirmed(posted);
       }
+
+      return finish('ok');
     }
 
     await sleep(250);
   }
 
-  console.info('[CTB GPT confirmation]', {
-    baselineUserCount:
-      Number(baseline?.entries?.length || 0),
-    currentUserCount:
-      Number(diagnosticCurrent?.entries?.length || 0),
-    latestUserKeyPresent:
-      !!diagnosticCurrent?.last?.key,
-    newUserRecognized: !!diagnosticPosted,
-    sameConversation:
-      normalizeAutoReturnConversationUrl(location.href) ===
-        conversationUrl,
-    inputPresent: !!diagnosticInput,
-    inputEmpty: diagnosticEmpty,
-    attachmentCount:
-      Number(diagnosticAttachment?.count || 0),
-    attachmentBusy:
-      diagnosticAttachment?.busy === true
-  });
-
-  return false;
+  return finish(
+    !diag.confirmedPost
+      ? 'new_post_unconfirmed'
+      : !diag.bodyMatched
+        ? 'body_mismatch'
+        : 'composer_unconfirmed'
+  );
 }
 
 function ctbChainStopWatcher() {
@@ -3490,6 +3659,29 @@ function chatgpt_waitForReadyAndSend(
  return;
  }
 
+ if (
+ requireExactText === true &&
+ exactPayloadMode === 'inline'
+ ) {
+ try {
+ const snapshot = ctbGetGptUserTurnSnapshot();
+
+ if (snapshot?.last?.key) {
+ const context =
+ chatgpt_getLatestAssistantContext();
+
+ snapshot.assistantAnchor =
+ context?.message ||
+ context?.assistant ||
+ context?.turn ||
+ null;
+
+ tracker.confirmationBaseline = snapshot;
+ tracker.inlineVerifiedAtClick = true;
+ }
+ } catch {}
+ }
+
  finished = true;
  cleanup();
 
@@ -3654,6 +3846,8 @@ async function chatgpt_pasteInput(
 
  chatgpt_pasteInput.__busy = true;
 
+ let releaseConfirmationGuard = () => {};
+
  try {
  const options = transferOptions || {};
  const autoReturnInput =
@@ -3748,6 +3942,17 @@ async function chatgpt_pasteInput(
  ? ctbGetGptUserTurnSnapshot()
  : null;
 
+ if (confirmationBaseline) {
+  const context =
+  chatgpt_getLatestAssistantContext();
+
+  confirmationBaseline.assistantAnchor =
+  context?.message ||
+  context?.assistant ||
+  context?.turn ||
+  null;
+ }
+
  const pasted = autoReturnInput
  ? chatgpt_pasteAutoReturnOnce(
  input,
@@ -3778,6 +3983,35 @@ async function chatgpt_pasteInput(
  };
  }
 
+ if (autoReturnInput) {
+ const markIntervention = event => {
+ if (
+ event.isTrusted &&
+ changeTracker.inlineVerifiedAtClick
+ ) {
+ changeTracker.confirmationIntervened = true;
+ }
+ };
+
+ const events = [
+ 'beforeinput','paste','drop','click'
+ ];
+
+ for (const type of events) {
+ document.addEventListener(
+ type,markIntervention,true
+ );
+ }
+
+ releaseConfirmationGuard = () => {
+ for (const type of events) {
+ document.removeEventListener(
+ type,markIntervention,true
+ );
+ }
+ };
+ }
+
  const result =
  await chatgpt_waitForReadyAndSend(
  expectedText,
@@ -3798,6 +4032,7 @@ async function chatgpt_pasteInput(
  try {
  confirmed =
  await ctbConfirmGptAutoReturnSend(
+ changeTracker.confirmationBaseline ||
  confirmationBaseline,
  expectedText,
  expectedConversationUrl,
@@ -3807,10 +4042,14 @@ async function chatgpt_pasteInput(
  typeof posted?.key === 'string'
  ? posted.key
  : '';
- }
+ },
+ () =>
+ changeTracker.inlineVerifiedAtClick === true &&
+ !changeTracker.confirmationIntervened
  );
  } catch (error) {
  confirmed = false;
+ ctbDiagEvent('confirmation','exception');
  }
 
  if (!confirmed) {
@@ -3835,6 +4074,7 @@ async function chatgpt_pasteInput(
 
  return result;
  } finally {
+ releaseConfirmationGuard();
  chatgpt_pasteInput.__busy =
  false;
  }
@@ -6711,13 +6951,105 @@ function telegram_getLastBotMessage() {
   return null;
 }
 
+function telegram_joinLastTwoReplies(texts) {
+  return texts
+    .filter(text =>
+      typeof text === 'string' &&
+      text.trim()
+    )
+    .slice(-2)
+    .join('\n\n');
+}
+
+function telegram_getLastTwoBotMessages() {
+  const chatKey = telegram_getCurrentChatKey();
+  const root = telegram_findMessageRoot();
+
+  if (!chatKey || !root) return null;
+
+  telegram_ensureAnswerBatchObserver();
+  telegram_captureAnswerBatch();
+
+  // 최신 답변 묶음의 캐시를 우선 사용.
+  // DOM에서 제거된 최근 답변도 보존.
+  if (
+    telegramAnswerBatchCache.chatKey === chatKey
+  ) {
+    const cached = telegramAnswerBatchCache
+      .messages
+      .map(message => message.text)
+      .filter(text =>
+        typeof text === 'string' &&
+        text.trim()
+      );
+
+    if (cached.length >= 2) {
+      return telegram_joinLastTwoReplies(cached);
+    }
+  }
+
+  // K 버전: 현재 대화의 수신 메시지만 선택.
+  const bubbles = Array.from(
+    root.querySelectorAll('.bubble')
+  ).filter(bubble =>
+    !telegram_cacheIsOutgoingBubble(bubble) &&
+    !bubble.closest(
+      '[hidden],[aria-hidden="true"],[inert]'
+    )
+  );
+
+  if (bubbles.length) {
+    const texts = bubbles.map(bubble =>
+      telegram_cacheBubbleDescriptor(
+        bubble,'in'
+      ).text
+    );
+
+    const result =
+      telegram_joinLastTwoReplies(texts);
+
+    if (result) return result;
+  }
+
+  // A 버전 fallback: 중첩 메시지 중복 제외.
+  const candidates = Array.from(
+    root.querySelectorAll(
+      '.messages-container .message,' +
+      '[data-message-id]'
+    )
+  ).filter(node =>
+    !node.closest(
+      '.own,.is-outgoing,.is-out,' +
+      '[hidden],[aria-hidden="true"],[inert]'
+    )
+  );
+
+  const messages = candidates.filter(node =>
+    !candidates.some(other =>
+      other !== node && other.contains(node)
+    )
+  );
+
+  const texts = messages.map(message =>
+    message.querySelector(
+      '.text-content,' +
+      '.message-text,' +
+      '[data-message-text]'
+    )?.innerText?.trim() || ''
+  );
+
+  return telegram_joinLastTwoReplies(texts) || null;
+}
+
 // tgCopyMode에 따라 적절한 함수 호출 (파라미터로 전달받은 mode 사용)
 function telegram_getMessageForMode(mode) {
   if (mode === 'all') {
     const all = telegram_getAllLastBotMessages();
     if (all) return all;
+    return telegram_getLastBotMessage();
   }
-  return telegram_getLastBotMessage();
+
+  return telegram_getLastTwoBotMessages();
 }
 
 const TELEGRAM_SEND_BUTTON_SELECTOR = 'button.btn-send, ' + 'button.bubbles-corner-button:not(.chat-secondary-button), ' + 'button[aria-label*="Send"], ' + 'button[aria-label*="보내"]';
@@ -10262,6 +10594,78 @@ function runBridgeRefreshHandler(key, done) {
   }
 }
 
+function ctbRecoverPanelAfterRefresh(
+  setStatus,finish
+) {
+  if (SITE !== 'chatgpt' && SITE !== 'telegram') {
+    finish(true);
+    return;
+  }
+
+  setStatus('↺ 자동화 연결 및 감시 확인 중');
+
+  chrome.runtime.sendMessage({
+    action:'ctbRecoverPanelAutomation',
+    chatKey:SITE === 'telegram'
+      ? telegram_getCurrentChatKey()
+      : ''
+  },function(result) {
+    const error = chrome.runtime.lastError;
+
+    if (error || !result?.ok) {
+      finish(false,'⚠️ 자동화 복구 확인 실패');
+      return;
+    }
+
+    if (
+      result.state === 'review' &&
+      result.acknowledge &&
+      window.confirm(
+        '완료보고의 실제 전달 여부를 확인하셨나요?\n\n' +
+        '확인을 누르면 오류 예약만 종료합니다.\n' +
+        '기존 메시지는 다시 전송하지 않습니다.\n' +
+        '새 RUN은 수동 버튼으로 시작하세요.'
+      )
+    ) {
+      chrome.runtime.sendMessage({
+        action:'ctbAcknowledgePanelError',
+        routeId:result.routeId,
+        updatedAt:result.updatedAt
+      },function(ack) {
+        const ackError = chrome.runtime.lastError;
+
+        if (ackError || !ack?.ok) {
+          finish(false,'⚠️ 오류 예약 종료 실패');
+          return;
+        }
+
+        setStatus(
+          '↺ 오류 예약 종료 · 새 RUN 수동 시작',
+          'ok'
+        );
+
+        finish(true);
+      });
+
+      return;
+    }
+
+    const views = {
+      recovered:'↺ 자동화 감시 확인 완료',
+      waiting:'↺ 연결 재확인 · 감시 복원 대기',
+      review:'⚠️ 전송 결과 확인 필요',
+      idle:'↺ 패널 새로고침 완료'
+    };
+
+    setStatus(
+      views[result.state] || views.waiting,
+      result.state === 'review' ? 'err' : 'ok'
+    );
+
+    finish(true);
+  });
+}
+
 let ctbLiveTabRefreshBusy = false;
 let ctbLiveTabRefreshPending = false;
 
@@ -10922,7 +11326,9 @@ function injectAIWidget() {
                   // 진행 중인 예약은 수정하지 않는다.
                   refreshAutoReturnRouteStatus();
 
-                  finish(true);
+                  ctbRecoverPanelAfterRefresh(
+                    setStatus,finish
+                  );
                 } catch (error) {
                   finish(false);
                 }
@@ -13390,7 +13796,7 @@ function injectTGWidget() {
       <button id="ctb-tg-btn2" class="ctb-btn">📥 → GPT</button>
       <div id="ctb-tgmode-row">
         <button id="ctb-tgmode-all" class="ctb-mode-btn ctb-mode-active">답변전체</button>
-        <button id="ctb-tgmode-last" class="ctb-mode-btn">마지막1개</button>
+        <button id="ctb-tgmode-last" class="ctb-mode-btn">마지막2개</button>
       </div>
       <button id="ctb-report-probe-copy" class="ctb-btn" style="display:none">📋 수집 후보 복사</button>
       <select id="ctb-ai-select" style="width:100%;margin-bottom:5px;padding:2px;font-size:9px;background:#2a2a55;color:#a78bfa;border:1px solid #3a3a5c;border-radius:5px;"><option value="">탭 목록 받는 중...</option></select>
@@ -13664,7 +14070,9 @@ function injectTGWidget() {
                     );
                   }
 
-                  finish(true);
+                  ctbRecoverPanelAfterRefresh(
+                    setStatus,finish
+                  );
                 } catch (error) {
                   finish(false);
                 }
@@ -14025,6 +14433,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         startedAt:ctbChainWatcher.startedAt
       } : null,
       scan:ctbDiagScan,
+      confirmation:ctbDiagConfirmation,
       probes:SITE === 'telegram'
         ? Array.from(ctbReportProbes.values())
           .slice(-30).map(probe => ({
