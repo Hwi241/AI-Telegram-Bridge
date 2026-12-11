@@ -6,7 +6,7 @@ window.__AI_TELEGRAM_BRIDGE_CONTENT_LOADED__ = true;
 
 // content.js v5.0
 // Claude, ChatGPT, Gemini, Telegram 범용 지원
-const CTB_RUNTIME_BUILD = '074-13-test';
+const CTB_RUNTIME_BUILD = '075-6-test';
 
 console.log(
   '[CTB] content runtime ' +
@@ -26,6 +26,92 @@ const SITE = (() => {
 })();
 
 const SITE_NAME = { claude: 'Claude', chatgpt: 'ChatGPT', gemini: 'Gemini', telegram: 'Telegram' }[SITE] || 'AI';
+
+const CTB_DIAG_KEY = 'ctb_diag_v1';
+
+const CTB_DIAG_CODES = {
+  chain: [
+    'A','B','C','D','E','F','G','H',
+    'I','J','K','L','M','N',
+    'anchor_wait','restore','other'
+  ],
+  watcher: ['stopped','scan_exception'],
+  dispatch: [
+    'ok','failed','runtime_error','stale_callback'
+  ],
+  restore: [
+    'ok','gpt_recovery_route_invalid',
+    'gpt_watcher_conflict','gpt_transfer_busy',
+    'gpt_recovery_anchor_unconfirmed','other'
+  ],
+  probe: [
+    'idle','waiting_job','waiting_report',
+    'ready_detected','ambiguous','cancelled',
+    'timeout','other'
+  ],
+  job: [
+    'unmatched','multiple','ignored',
+    'confirmed','failed'
+  ],
+  delivery: ['ok','failed','runtime_error']
+};
+
+let ctbDiagScan = {};
+
+function ctbDiagRead() {
+  try {
+    const raw = JSON.parse(
+      sessionStorage.getItem(CTB_DIAG_KEY) || '[]'
+    );
+
+    if (!Array.isArray(raw)) return [];
+
+    return raw.filter(item =>
+      Number.isFinite(item?.at) &&
+      Object.hasOwn(CTB_DIAG_CODES,item.kind) &&
+      CTB_DIAG_CODES[item.kind].includes(item.code)
+    ).slice(-80).map(item => ({
+      at:item.at,
+      kind:item.kind,
+      code:item.code
+    }));
+  } catch {
+    return [];
+  }
+}
+
+function ctbDiagEvent(kind, code) {
+  try {
+    if (!Object.hasOwn(CTB_DIAG_CODES,kind)) return;
+
+    if (!CTB_DIAG_CODES[kind].includes(code)) {
+      code = 'other';
+    }
+
+    if (!CTB_DIAG_CODES[kind].includes(code)) return;
+
+    const events = ctbDiagRead();
+    const last = events[events.length-1];
+
+    if (
+      last?.kind === kind &&
+      last?.code === code &&
+      Date.now() - last.at < 10000
+    ) return;
+
+    events.push({
+      at:Date.now(),
+      kind,
+      code
+    });
+
+    sessionStorage.setItem(
+      CTB_DIAG_KEY,
+      JSON.stringify(events.slice(-80))
+    );
+  } catch {}
+}
+
 
 // ── 복사 모드: 'full' | 'code' (AI→TG)
 let copyMode = 'code'; // 기본값: 코드블록
@@ -663,6 +749,16 @@ function ctbChainIsRunInstruction(value) {
 }
 
 function ctbChainGetInstruction(context) {
+  ctbDiagScan = {
+    at:Date.now(),
+    context:!!(context?.assistant && context?.turn),
+    blocks:0,
+    run:false,
+    approval:false,
+    valid:false,
+    root:false
+  };
+
   if (!context?.assistant || !context?.turn) {
     return null;
   }
@@ -700,6 +796,8 @@ function ctbChainGetInstruction(context) {
     blocks.set(root, text);
   }
 
+  ctbDiagScan.blocks = blocks.size;
+
   if (blocks.size !== 1) {
     return null;
   }
@@ -708,7 +806,16 @@ function ctbChainGetInstruction(context) {
     blocks.values()
   )[0];
 
-  return ctbChainIsRunInstruction(instruction)
+  const diagLines = instruction.split('\n');
+  ctbDiagScan.run =
+    diagLines[0]?.trim() === '/run';
+  ctbDiagScan.approval =
+    diagLines[diagLines.length-1]?.trim() ===
+      CTB_CHAIN_APPROVAL_LINE;
+  ctbDiagScan.valid =
+    ctbChainIsRunInstruction(instruction);
+
+  return ctbDiagScan.valid
     ? instruction
     : null;
 }
@@ -1149,6 +1256,15 @@ function ctbChainTrace(status) {
 
   ctbChainWatcher.lastTrace = status;
 
+  ctbDiagEvent(
+    'chain',
+    status.startsWith('C: 완료보고')
+      ? 'anchor_wait'
+      : status.startsWith('새로고침')
+        ? 'restore'
+        : status.match(/^([A-N]):/)?.[1] || 'other'
+  );
+
   const panel = document.getElementById('ctb-ai-panel');
   let el = panel?.querySelector('#ctb-chain-trace');
 
@@ -1554,6 +1670,10 @@ async function ctbConfirmGptAutoReturnSend(
 }
 
 function ctbChainStopWatcher() {
+  if (ctbChainWatcher.active) {
+    ctbDiagEvent('watcher','stopped');
+  }
+
   if (ctbChainWatcher.timer) {
     clearInterval(ctbChainWatcher.timer);
   }
@@ -1592,32 +1712,59 @@ function ctbChainRequestStop(reason) {
   );
 }
 
+function ctbFindRecoveryAnchor(snapshot, key) {
+  if (!key || !snapshot?.last?.turn?.isConnected) {
+    return null;
+  }
+
+  const matches = (snapshot.entries || []).filter(
+    item =>
+      item.turn?.isConnected &&
+      [item.key, ...(item.aliases || [])].includes(key)
+  );
+
+  if (matches.length !== 1) return null;
+
+  const anchor = matches[0];
+  const latest = snapshot.last;
+
+  if (ctbGptSameUserTurn(anchor, latest)) {
+    return anchor;
+  }
+
+  if (
+    anchor.turn.contains(latest.turn) ||
+    latest.turn.contains(anchor.turn)
+  ) return null;
+
+  return (
+    anchor.turn.compareDocumentPosition(latest.turn) &
+    Node.DOCUMENT_POSITION_FOLLOWING
+  ) ? anchor : null;
+}
+
 function ctbRecoveryAllowsAssistant(
   snapshot,
   recoveryUserKey,
   assistant
 ) {
+  const anchor = ctbFindRecoveryAnchor(
+    snapshot, recoveryUserKey
+  );
+
   const user = snapshot?.last;
 
   if (
-    !recoveryUserKey ||
+    !anchor ||
     !user?.turn?.isConnected ||
-    ![
-      user.key,
-      ...(user.aliases || [])
-    ].includes(recoveryUserKey) ||
     !assistant?.isConnected
-  ) {
-    return false;
-  }
+  ) return false;
 
   if (
     user.turn === assistant ||
     user.turn.contains(assistant) ||
     assistant.contains(user.turn)
-  ) {
-    return false;
-  }
+  ) return false;
 
   return !!(
     user.turn.compareDocumentPosition(assistant) &
@@ -1647,6 +1794,8 @@ function ctbReadLatestButtonRun(
         chatgpt_extractCodeText(item)
       ) === text
   );
+
+  ctbDiagScan.root = !!node;
 
   if (!node) return null;
 
@@ -1904,13 +2053,9 @@ function ctbRestoreGptChain(route) {
 
   const snapshot = ctbGetGptUserTurnSnapshot();
 
-  if (
-    ![
-      snapshot?.last?.key,
-      ...(snapshot?.last?.aliases || [])
-    ].includes(route.recoveryUserKey) ||
-    !snapshot.last.turn?.isConnected
-  ) {
+  if (!ctbFindRecoveryAnchor(
+    snapshot, route.recoveryUserKey
+  )) {
     return {
       ok: false,
       error: 'gpt_recovery_anchor_unconfirmed'
@@ -2201,7 +2346,13 @@ function ctbChainStartWatcher(options) {
         return;
       }
 
-      const next = ctbChainFindNewRunBox();
+      let next;
+      try {
+        next = ctbChainFindNewRunBox();
+      } catch {
+        ctbDiagEvent('watcher','scan_exception');
+        return;
+      }
 
       if (!next) {
         ctbChainWatcher.candidateRoot = null;
@@ -2261,6 +2412,15 @@ function ctbChainStartWatcher(options) {
         },
         function(response) {
           const runtimeError = chrome.runtime.lastError;
+
+          ctbDiagEvent(
+            'dispatch',
+            runtimeError
+              ? 'runtime_error'
+              : response?.ok === true
+                ? 'ok'
+                : 'failed'
+          );
 
           if (
             !ctbChainWatcher.active ||
@@ -4788,6 +4948,10 @@ function ctbObserveRegisteredReportProbes(descriptor) {
     );
 
     if (pending.length !== 1) {
+      ctbDiagEvent(
+        'job',
+        pending.length ? 'multiple' : 'unmatched'
+      );
       return;
     }
 
@@ -5278,6 +5442,7 @@ function ctbReportProbeStop(
 ) {
   probe.active = false;
   probe.status = status;
+  ctbDiagEvent('probe',status);
 
   ctbReportProbeShow(message, type, probe);
 
@@ -5801,6 +5966,15 @@ function ctbReportProbeObserve(
         }, function(result) {
           const runtimeError = chrome.runtime.lastError;
 
+          ctbDiagEvent(
+            'job',
+            result?.ignored
+              ? 'ignored'
+              : !runtimeError && result?.ok
+                ? 'confirmed'
+                : 'failed'
+          );
+
           if (result?.ignored === true) {
             probe.jobId = '';
             probe.jobConfirmed = false;
@@ -6054,6 +6228,15 @@ function ctbReportProbeObserve(
       },
       function(deliveryResult) {
         const runtimeError = chrome.runtime.lastError;
+
+        ctbDiagEvent(
+          'delivery',
+          runtimeError
+            ? 'runtime_error'
+            : deliveryResult?.ok
+              ? 'ok'
+              : 'failed'
+        );
 
         if (
           probe.status === 'cancelled' ||
@@ -13801,6 +13984,68 @@ function injectTokenCounter() {
 // 메시지 리스너
 // ────────────────────────────────────────
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (msg.action === 'ctbGetErrorReport') {
+    if (SITE === 'chatgpt') {
+      try {
+        ctbDiagScan = {};
+        ctbReadLatestButtonRun();
+      } catch {
+        ctbDiagEvent('watcher','scan_exception');
+      }
+    }
+
+    sendResponse({
+      build:CTB_RUNTIME_BUILD,
+      site:SITE,
+      hidden:document.hidden,
+      streaming:SITE === 'chatgpt'
+        ? chatgpt_isStreaming()
+        : false,
+      autoSend:
+        document.getElementById(
+          'ctb-ai-autosend'
+        )?.checked ?? null,
+      autoReturn:
+        document.getElementById(
+          'ctb-ai-auto-return'
+        )?.checked ?? null,
+      chain:SITE === 'chatgpt' ? {
+        active:ctbChainWatcher.active,
+        sending:ctbChainWatcher.sending,
+        sameConversation:
+          ctbChainWatcher.conversationUrl ===
+          normalizeAutoReturnConversationUrl(
+            location.href
+          ),
+        recovery:!!ctbChainWatcher.recoveryUserKey,
+        baselineConnected:
+          !!ctbChainWatcher.baselineAssistant?.isConnected,
+        candidate:!!ctbChainWatcher.candidateText,
+        attempted:!!ctbChainWatcher.lastAttemptText,
+        startedAt:ctbChainWatcher.startedAt
+      } : null,
+      scan:ctbDiagScan,
+      probes:SITE === 'telegram'
+        ? Array.from(ctbReportProbes.values())
+          .slice(-30).map(probe => ({
+            active:probe.active,
+            status:probe.status,
+            stage:/^\d+-\d+$/.test(probe.runStage || '')
+              ? probe.runStage : '',
+            hasJob:!!probe.jobId,
+            confirmed:!!probe.jobConfirmed,
+            begin:!!probe.beginSeen,
+            ready:!!probe.readySeen,
+            bounded:!!probe.boundedOnly,
+            candidates:probe.candidates.length
+          }))
+        : [],
+      events:ctbDiagRead()
+    });
+
+    return true;
+  }
+
   if (msg.action === 'ctbAiTabListChanged') {
     ctbRefreshLiveAiTabs();
     sendResponse({ok: true});
@@ -13808,9 +14053,14 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
 
   if (msg.action === 'ctbRestoreGptChain') {
-    sendResponse(
-      ctbRestoreGptChain(msg.route)
+    const result = ctbRestoreGptChain(msg.route);
+
+    ctbDiagEvent(
+      'restore',
+      result?.ok ? 'ok' : result?.error
     );
+
+    sendResponse(result);
     return true;
   }
 

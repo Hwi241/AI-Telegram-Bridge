@@ -487,3 +487,155 @@ if (document.readyState === 'loading') {
 } else {
   initCtbGptRefresh();
 }
+
+
+function ctbReportErrorCategory(error) {
+  const text = String(error || '');
+
+  if (!text) return '';
+
+  const rules = [
+    [/중복|이미 전송/,'duplicate'],
+    [/코드박스|복사|clipboard/i,'copy'],
+    [/원문|실행 지침 형식/,'instruction'],
+    [/Job|보고서|완료보고/,'job_report'],
+    [/입력창|첨부|답변 중/,'composer'],
+    [/대화|원본|탭/,'target'],
+    [/불명확|미확인|확인 실패/,'unconfirmed'],
+    [/Telegram/,'telegram']
+  ];
+
+  return rules.find(rule =>
+    rule[0].test(text)
+  )?.[1] || 'other';
+}
+
+function ctbInitErrorReport() {
+  const button =
+    document.getElementById('ctb-copy-error-report');
+  const status =
+    document.getElementById('ctb-error-report-status');
+  const output =
+    document.getElementById('ctb-error-report-text');
+
+  if (!button || !status || !output) return;
+
+  button.addEventListener('click', async () => {
+    button.disabled = true;
+    status.textContent = '진단 정보 수집 중';
+
+    try {
+      const data = await chrome.storage.local.get([
+        'bridge_auto_return_routes',
+        'bridge_initial_auto_run_v1',
+        'bridge_gpt_auto_refresh_v1'
+      ]);
+
+      const tabs = await chrome.tabs.query({
+        url:[
+          'https://chatgpt.com/*',
+          'https://chat.openai.com/*',
+          'https://web.telegram.org/*'
+        ]
+      });
+
+      const snapshots = await Promise.all(
+        tabs.map(async tab => {
+          const meta = {
+            tabId:tab.id,
+            active:!!tab.active,
+            discarded:!!tab.discarded,
+            status:tab.status
+          };
+
+          if (tab.discarded) return meta;
+
+          try {
+            const report = await Promise.race([
+              chrome.tabs.sendMessage(
+                tab.id,
+                {action:'ctbGetErrorReport'},
+                {frameId:0}
+              ),
+              new Promise(resolve =>
+                setTimeout(() => resolve(null),1500)
+              )
+            ]);
+
+            return {
+              ...meta,
+              report:report || 'no_response'
+            };
+          } catch {
+            return {
+              ...meta,
+              report:'unavailable'
+            };
+          }
+        })
+      );
+
+      const routes = (
+        Array.isArray(data.bridge_auto_return_routes)
+          ? data.bridge_auto_return_routes
+          : []
+      ).slice().sort((a,b) =>
+        Number(b.updatedAt || 0) -
+        Number(a.updatedAt || 0)
+      ).slice(0,40).map(route => ({
+        sourceTabId:route.sourceTabId,
+        telegramTabId:route.telegramTabId,
+        stage:/^d+-d+$/.test(route.runStage || '')
+          ? route.runStage : '',
+        status:route.status,
+        phase:route.phase,
+        errorCategory:ctbReportErrorCategory(route.error),
+        hasDiagnostic:!!route.diagnostic,
+        hasJob:!!route.jobId,
+        recovery:!!route.recoveryUserKey,
+        bounded:!!route.boundedOnly,
+        cycle:route.chainCycle,
+        createdAt:route.createdAt,
+        updatedAt:route.updatedAt,
+        lastHealthyAt:route.lastHealthyAt
+      }));
+
+      output.value = JSON.stringify({
+        reportVersion:1,
+        generatedAt:new Date().toISOString(),
+        initialAuto:
+          data.bridge_initial_auto_run_v1?.enabled === true,
+        refresh:
+          data.bridge_gpt_auto_refresh_v1?.enabled === true,
+        routes,
+        tabs:snapshots
+      },null,2);
+
+      output.hidden = false;
+
+      try {
+        await navigator.clipboard.writeText(output.value);
+        status.textContent = '복사 완료';
+      } catch {
+        output.focus();
+        output.select();
+
+        status.textContent = document.execCommand('copy')
+          ? '복사 완료'
+          : '선택된 리포트를 직접 복사하세요';
+      }
+    } catch {
+      status.textContent = '리포트 수집 실패';
+    } finally {
+      button.disabled = false;
+    }
+  });
+}
+
+if (document.readyState === 'loading') {
+  document.addEventListener(
+    'DOMContentLoaded',ctbInitErrorReport
+  );
+} else {
+  ctbInitErrorReport();
+}
