@@ -6,7 +6,7 @@ window.__AI_TELEGRAM_BRIDGE_CONTENT_LOADED__ = true;
 
 // content.js v5.0
 // Claude, ChatGPT, Gemini, Telegram 범용 지원
-const CTB_RUNTIME_BUILD = '074-2-test';
+const CTB_RUNTIME_BUILD = '074-13-test';
 
 console.log(
   '[CTB] content runtime ' +
@@ -1627,10 +1627,9 @@ function ctbRecoveryAllowsAssistant(
 
 let ctbInitialFindTrace = '';
 
-function ctbReadLatestButtonRun() {
-  const context =
-    chatgpt_getLatestAssistantContext();
-
+function ctbReadLatestButtonRun(
+  context = chatgpt_getLatestAssistantContext()
+) {
   if (!context) return null;
 
   const text = ctbChainGetInstruction(context);
@@ -1665,7 +1664,7 @@ function ctbChainFindNewRunBox(initialUserKey = '') {
     return ctbReadLatestButtonRun();
   }
 
-  const trace = (message) => {
+  const trace = message => {
     if (initialUserKey) {
       ctbInitialFindTrace = message;
     } else {
@@ -1673,49 +1672,38 @@ function ctbChainFindNewRunBox(initialUserKey = '') {
     }
   };
 
-  const selector =
-    '[data-chatgpt-search-unit-key$=":assistant"],' +
-    'section[data-turn="assistant"],' +
-    '[data-message-author-role="assistant"],' +
-    '[data-markdown-text-style="assistant-message"]';
+  if (!initialUserKey && !ctbChainWatcher.active) {
+    return null;
+  }
 
-  const assistants = Array.from(
-    document.querySelectorAll(selector)
-  ).filter(node => node.isConnected);
+  const context = chatgpt_getLatestAssistantContext();
 
-  const assistant = assistants[assistants.length - 1];
+  const assistant =
+    context?.message ||
+    context?.assistant ||
+    context?.turn;
 
-  if (!assistant) {
+  if (!assistant?.isConnected) {
     trace('B: GPT 답변 DOM 없음');
     return null;
   }
 
-  if (
-    initialUserKey &&
-    !ctbRecoveryAllowsAssistant(
-      ctbGetGptUserTurnSnapshot(),
-      initialUserKey,
-      assistant
-    )
-  ) {
-    trace('최신 사용자 메시지와 GPT 답변 연결 확인 실패');
-    return null;
-  }
+  const recoveryKey =
+    initialUserKey ||
+    ctbChainWatcher.recoveryUserKey;
 
-  if (!initialUserKey) {
-    if (
-      ctbChainWatcher.recoveryUserKey &&
-      !ctbRecoveryAllowsAssistant(
-        ctbGetGptUserTurnSnapshot(),
-        ctbChainWatcher.recoveryUserKey,
-        assistant
-      )
-    ) {
-      trace('복원 기준 메시지 이후 답변 대기');
+  if (recoveryKey) {
+    if (!ctbRecoveryAllowsAssistant(
+      ctbGetGptUserTurnSnapshot(),
+      recoveryKey,
+      assistant
+    )) {
+      trace('C: 완료보고 이후 신규 답변 대기');
       return null;
     }
-
-    const baseline = ctbChainWatcher.baselineAssistant;
+  } else {
+    const baseline =
+      ctbChainWatcher.baselineAssistant;
 
     if (baseline?.isConnected) {
       if (
@@ -1727,68 +1715,33 @@ function ctbChainFindNewRunBox(initialUserKey = '') {
         return null;
       }
 
-      if (
-        !(
-          baseline.compareDocumentPosition(assistant) &
-          Node.DOCUMENT_POSITION_FOLLOWING
-        )
-      ) {
+      if (!(
+        baseline.compareDocumentPosition(assistant) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+      )) {
         trace('D: GPT 답변 순서 불일치');
         return null;
       }
     } else if (
-      ctbChainNormalizeText(assistant.textContent || '') ===
-      ctbChainWatcher.baselineText
+      ctbChainNormalizeText(
+        context.assistant?.textContent || ''
+      ) === ctbChainWatcher.baselineText
     ) {
       trace('E: 기존 답변 본문');
       return null;
     }
   }
 
-  const roots = new Set();
+  const next = ctbReadLatestButtonRun(context);
 
-  for (const node of assistant.querySelectorAll(
-    '[data-markdown-copy="code-block"],' +
-    '[id="code-block-viewer"],pre,.cm-content'
-  )) {
-    const root =
-      node.closest('[data-markdown-copy="code-block"]') ||
-      node.closest('[id="code-block-viewer"]') ||
-      node.closest('pre') ||
-      node;
-
-    if (assistant.contains(root)) {
-      roots.add(root);
-    }
-  }
-
-  if (roots.size !== 1) {
-    trace(
-      'F: 최신 답변 코드박스 ' + roots.size + '개'
-    );
-    return null;
-  }
-
-  const root = Array.from(roots)[0];
-
-  const text = ctbChainNormalizeText(
-    chatgpt_extractCodeText(root)
-  );
-
-  if (!ctbChainIsRunInstruction(text)) {
-    const lines = text.split('\n');
-
-    trace(
-      'G: 실행 형식 불일치 · /run=' +
-      (lines[0]?.trim() === '/run') +
-      ' · 승인=' +
-      (lines[lines.length - 1]?.trim() === '실행해')
-    );
+  if (!next) {
+    trace('F: 유효한 신규 /run 대기');
     return null;
   }
 
   trace('H: 유효한 /run 발견');
-  return { root, text };
+
+  return next;
 }
 
 function ctbGetStrictDomCopyText(next) {
@@ -1952,7 +1905,10 @@ function ctbRestoreGptChain(route) {
   const snapshot = ctbGetGptUserTurnSnapshot();
 
   if (
-    snapshot?.last?.key !== route.recoveryUserKey ||
+    ![
+      snapshot?.last?.key,
+      ...(snapshot?.last?.aliases || [])
+    ].includes(route.recoveryUserKey) ||
     !snapshot.last.turn?.isConnected
   ) {
     return {
@@ -2273,8 +2229,8 @@ function ctbChainStartWatcher(options) {
       }
 
       if (
-        next.root !== ctbChainWatcher.candidateRoot ||
-        next.text !== ctbChainWatcher.candidateText
+        next.text !== ctbChainWatcher.candidateText ||
+        !ctbChainWatcher.candidateSince
       ) {
         ctbChainWatcher.candidateRoot = next.root;
         ctbChainWatcher.candidateText = next.text;
@@ -2305,6 +2261,12 @@ function ctbChainStartWatcher(options) {
         },
         function(response) {
           const runtimeError = chrome.runtime.lastError;
+
+          if (
+            !ctbChainWatcher.active ||
+            ctbChainWatcher.routeId !== routeId ||
+            ctbChainWatcher.token !== token
+          ) return;
 
           if (runtimeError || response?.ok !== true) {
             ctbChainTrace(
