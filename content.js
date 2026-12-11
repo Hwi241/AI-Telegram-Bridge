@@ -6,7 +6,7 @@ window.__AI_TELEGRAM_BRIDGE_CONTENT_LOADED__ = true;
 
 // content.js v5.0
 // Claude, ChatGPT, Gemini, Telegram 범용 지원
-const CTB_RUNTIME_BUILD = '076-3-test';
+const CTB_RUNTIME_BUILD = '077-2-test';
 
 console.log(
   '[CTB] content runtime ' +
@@ -757,6 +757,18 @@ function ctbChainIsRunInstruction(value) {
   );
 }
 
+function ctbChainSelectInstruction(texts) {
+  const valid = texts.filter(
+    ctbChainIsRunInstruction
+  );
+
+  return {
+    count:valid.length,
+    text:valid.length === 1
+      ? valid[0] : null
+  };
+}
+
 function ctbChainGetInstruction(context) {
   ctbDiagScan = {
     at:Date.now(),
@@ -780,6 +792,10 @@ function ctbChainGetInstruction(context) {
   const blocks = new Map();
 
   for (const node of candidates) {
+    if (node.closest(
+      '[hidden],[aria-hidden="true"],[inert]'
+    )) continue;
+
     const root =
       node.closest?.(
         '[data-markdown-copy="code-block"]'
@@ -807,26 +823,31 @@ function ctbChainGetInstruction(context) {
 
   ctbDiagScan.blocks = blocks.size;
 
-  if (blocks.size !== 1) {
-    return null;
-  }
+  const texts = Array.from(blocks.values());
+  const selected = ctbChainSelectInstruction(texts);
 
-  const instruction = Array.from(
-    blocks.values()
-  )[0];
+  ctbDiagScan.runBlocks = texts.filter(
+    text => text.split('\n')[0]?.trim() === '/run'
+  ).length;
 
-  const diagLines = instruction.split('\n');
-  ctbDiagScan.run =
-    diagLines[0]?.trim() === '/run';
-  ctbDiagScan.approval =
-    diagLines[diagLines.length-1]?.trim() ===
-      CTB_CHAIN_APPROVAL_LINE;
-  ctbDiagScan.valid =
-    ctbChainIsRunInstruction(instruction);
+  ctbDiagScan.validBlocks = selected.count;
+  ctbDiagScan.run = ctbDiagScan.runBlocks > 0;
 
-  return ctbDiagScan.valid
-    ? instruction
-    : null;
+  ctbDiagScan.approval = texts.some(
+    text => text.split('\n').at(-1)?.trim() ===
+      CTB_CHAIN_APPROVAL_LINE
+  );
+
+  ctbDiagScan.valid = !!selected.text;
+
+  ctbDiagScan.selection =
+    selected.count === 1
+      ? 'unique'
+      : selected.count > 1
+        ? 'multiple'
+        : 'none';
+
+  return selected.text;
 }
 
 function chatgpt_collectResponseDiagnostics() {
@@ -1959,6 +1980,9 @@ function ctbReadLatestButtonRun(
 
   const node = candidates.slice().reverse().find(
     item =>
+      !item.closest(
+        '[hidden],[aria-hidden="true"],[inert]'
+      ) &&
       ctbChainNormalizeText(
         chatgpt_extractCodeText(item)
       ) === text

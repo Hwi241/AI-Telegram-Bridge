@@ -229,7 +229,8 @@ async function captureChatgptCodeByCopyButton(
       world: 'MAIN',
       func: async function(
         copyTrigger,
-        nativeWaitMs
+        nativeWaitMs,
+        strictExpectedText
       ) {
         const sleep =
           function(ms) {
@@ -244,6 +245,99 @@ async function captureChatgptCodeByCopyButton(
               .replace(/\r\n/g, '\n')
               .replace(/\r/g, '\n');
           };
+
+        function normalizeRun(value) {
+          return String(value || '')
+            .replace(/\r\n?/g,'\n')
+            .replace(/\u00a0/g,' ')
+            .replace(/\u200b/g,'')
+            .replace(/\n+$/g,'');
+        }
+
+        function readRunNode(node) {
+          if (!node) return '';
+          if (node.nodeType === 3) {
+            return node.nodeValue || '';
+          }
+
+          if (node.nodeType !== 1) return '';
+          if (node.tagName === 'BR') return '\n';
+
+          if (node.matches(
+            '[data-markdown-copy="exclude"]'
+          )) return '';
+
+          return Array.from(node.childNodes)
+            .map(readRunNode)
+            .join('');
+        }
+
+        function readNativeRunBlock(block) {
+          const editor = block.querySelector(
+            '[role="textbox"][aria-label="Edit code"]'
+          ) || block.querySelector(
+            '[role="textbox"][data-language]'
+          ) || block.querySelector(
+            '[contenteditable="true"][data-language]'
+          );
+
+          if (editor) {
+            const lines = Array.from(
+              editor.querySelectorAll('.cm-line')
+            );
+
+            if (lines.length) {
+              return normalizeRun(
+                lines.map(line =>
+                  line.textContent || ''
+                ).join('\n')
+              );
+            }
+
+            if ((editor.textContent || '').trim()) {
+              return normalizeRun(editor.textContent);
+            }
+          }
+
+          const code = Array.from(
+            block.querySelectorAll('pre code, code')
+          ).find(node =>
+            !node.closest(
+              '[data-markdown-copy="exclude"]'
+            )
+          );
+
+          return normalizeRun(readRunNode(code));
+        }
+
+        function selectNativeRunBlock(blocks,expected) {
+          if (!expected) {
+            return blocks[blocks.length-1] || null;
+          }
+
+          const valid = blocks.filter(block => {
+            if (block.closest(
+              '[hidden],[aria-hidden="true"],[inert]'
+            )) return false;
+
+            const lines =
+              readNativeRunBlock(block).split('\n');
+
+            return (
+              lines[0]?.trim() === '/run' &&
+              lines.at(-1)?.trim() === '실행해' &&
+              lines.filter(line =>
+                line.trim() === '실행해'
+              ).length === 1
+            );
+          });
+
+          return valid.length === 1 &&
+            readNativeRunBlock(valid[0]) ===
+              normalizeRun(expected)
+            ? valid[0]
+            : null;
+        }
 
         const assistantCandidates =
           Array.from(
@@ -306,8 +400,22 @@ async function captureChatgptCodeByCopyButton(
           };
         }
 
-        const block =
-          blocks[blocks.length - 1];
+        const block = selectNativeRunBlock(
+          blocks,strictExpectedText
+        );
+
+        if (!block) {
+          return {
+            ok:false,
+            copyTrigger,
+            codeBlockFound:false,
+            copyButtonFound:false,
+            targetReady:false,
+            targetReadyElapsedMs:0,
+            errorCode:'CODE_BLOCK_NOT_FOUND',
+            error:'유일한 실행 지침 복사 대상 미확인'
+          };
+        }
 
         const exactSelectors = [
           'button[data-testid="copy-code-button"]',
@@ -391,8 +499,9 @@ async function captureChatgptCodeByCopyButton(
               return node && node.isConnected;
             });
 
-            const lastBlock =
-              currentBlocks[currentBlocks.length - 1];
+            const lastBlock = selectNativeRunBlock(
+              currentBlocks,strictExpectedText
+            );
 
             const attached =
               block.isConnected &&
@@ -841,6 +950,26 @@ async function captureChatgptCodeByCopyButton(
 
         try {
           try {
+            if (strictExpectedText) {
+              const currentBlocks = Array.from(
+                turn.querySelectorAll(
+                  '[data-markdown-copy="code-block"]'
+                )
+              ).filter(node => node?.isConnected);
+
+              if (
+                selectNativeRunBlock(
+                  currentBlocks,strictExpectedText
+                ) !== block ||
+                !copyButton.isConnected ||
+                !block.contains(copyButton)
+              ) {
+                throw new Error(
+                  '복사 직전 실행 지침 변경'
+                );
+              }
+            }
+
             copyButton.click();
             copyClicked = true;
           } catch (error) {
@@ -980,7 +1109,8 @@ async function captureChatgptCodeByCopyButton(
       },
       args: [
         normalizedCopyTrigger,
-        nativeWaitMs
+        nativeWaitMs,
+        options?.strictExpectedText || ''
       ]
     });
   } catch (error) {
@@ -1233,7 +1363,8 @@ function ctbTransferNow() {
 async function ctbCaptureChatgptCodeWithFallback(
   sourceAiTab,
   copyTrigger,
-  timing
+  timing,
+  strictExpectedText = ''
 ) {
   const normalizedCopyTrigger =
     copyTrigger === 'queued'
@@ -1274,7 +1405,8 @@ async function ctbCaptureChatgptCodeWithFallback(
           nativeWaitMs:
             before?.ok === true
               ? 650
-              : 5000
+              : 5000,
+          strictExpectedText
         }
       );
 
@@ -3025,7 +3157,8 @@ async function ctbRetryStrictNativeCopy(
       await ctbCaptureChatgptCodeWithFallback(
         sourceAiTab,
         copyTrigger,
-        timing
+        timing,
+        expectedText
       );
 
     if (
@@ -3500,7 +3633,8 @@ async function handleAiToTelegramImpl(
           await ctbCaptureChatgptCodeWithFallback(
             sourceAiTab,
             copyTrigger,
-            transferTiming
+            transferTiming,
+            strictExpectedText
           )
       };
     } catch (e) {
