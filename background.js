@@ -1796,6 +1796,39 @@ const CTB_JOB_SLOT_POLL_MS = 750;
 let ctbJobSlotTail = Promise.resolve();
 const ctbJobSlotPendingSources = new Set();
 
+let ctbTraceWriteTail = Promise.resolve();
+
+function ctbTraceRoute(route) {
+  return route ? {
+    sourceTabId:route.sourceTabId,
+    telegramTabId:route.telegramTabId,
+    createdAt:route.createdAt,
+    stage:/^[0-9]+(?:-[0-9]+){1,2}$/.test(route.runStage || '')
+      ? route.runStage : '',
+    jobId:/^J[0-9]{4,}-[0-9]{6}-[0-9]{2}$/.test(route.jobId || '')
+      ? route.jobId : '',
+    status:route.status,
+    phase:route.phase,
+    uncertain:!!route.uncertainSendAt,
+    completedAt:route.completedAt || 0
+  } : null;
+}
+
+function ctbTraceBackground(event,detail) {
+  try {
+    const item = {at:Date.now(),event,...detail};
+    ctbTraceWriteTail = ctbTraceWriteTail.then(async()=>{
+      const key = 'ctb_background_trace_v2';
+      const stored = await chrome.storage.local.get(key);
+      const events = Array.isArray(stored[key])
+        ? stored[key] : [];
+      await chrome.storage.local.set({
+        [key]:[...events,item].slice(-120)
+      });
+    }).catch(()=>{});
+  } catch {}
+}
+
 function ctbJobSlotGate(routes,slot,observed) {
   const related = routes.filter(route =>
     route.telegramTabId === slot.telegramTabId &&
@@ -1901,20 +1934,44 @@ async function ctbRunAutoReturnWhenJobSlotReady(request,operation) {
   const prepared = ctbPrepareJobSlot(request).catch(() => null);
   let slot = null;
   let notified = false;
+  let lastGate = '';
 
   const pending = ctbJobSlotTail.then(async function() {
     slot = await prepared;
     if (!slot) return {ok:false,error:'전송 원본 또는 Telegram 채팅 미확인'};
     const observed = new Set();
 
+    ctbTraceBackground('slot_enter',{
+      sourceTabId:slot.sourceTabId,
+      telegramTabId:slot.telegramTabId,
+      stage:ctbReadRunStage(slot.snapshot.text),
+      kind:slot.kind
+    });
+
     while (Date.now() < deadline) {
       const result = await ctbQueueReturnMutation(async function() {
         if (Date.now() >= deadline) {
           return {ok:false,error:'Job 등록 대기 시간 초과'};
         }
+        const gateRoutes = await ctbReadReturnRoutes();
         const gate = ctbJobSlotGate(
-          await ctbReadReturnRoutes(),slot,observed
+          gateRoutes,slot,observed
         );
+
+        if (lastGate !== gate.state) {
+          lastGate = gate.state;
+          ctbTraceBackground('slot_decision',{
+            sourceTabId:slot.sourceTabId,
+            telegramTabId:slot.telegramTabId,
+            stage:ctbReadRunStage(slot.snapshot.text),
+            decision:gate.state,
+            related:gateRoutes.filter(route=>
+              route.telegramTabId === slot.telegramTabId &&
+              (!route.telegramChatKey ||
+                route.telegramChatKey === slot.chatKey)
+            ).slice(-20).map(ctbTraceRoute)
+          });
+        }
         if (gate.state === 'blocked') return {ok:false,error:gate.reason};
         if (gate.state === 'waiting') {
           for (const token of gate.tokens) observed.add(token);
@@ -1926,6 +1983,12 @@ async function ctbRunAutoReturnWhenJobSlotReady(request,operation) {
         if (Date.now() >= deadline) {
           return {ok:false,error:'Job 등록 대기 시간 초과'};
         }
+        ctbTraceBackground('slot_release',{
+          sourceTabId:slot.sourceTabId,
+          telegramTabId:slot.telegramTabId,
+          stage:ctbReadRunStage(slot.snapshot.text)
+        });
+
         return operation(slot);
       });
 
@@ -2249,6 +2312,21 @@ async function ctbWriteReturnRoute(route) {
   await chrome.storage.local.set({
     [CTB_RETURN_KEY]: [...retained, route]
   });
+
+  const prior = existing.find(item=>item.token === route.token);
+
+  if (!prior ||
+      prior.status !== route.status ||
+      prior.phase !== route.phase ||
+      prior.jobId !== route.jobId) {
+    ctbTraceBackground('route_transition',{
+      previous:ctbTraceRoute(prior),
+      current:ctbTraceRoute(route),
+      superseded:retained.filter(item=>
+        supersedes.has(item.token)
+      ).map(ctbTraceRoute)
+    });
+  }
 
   await ctbSyncReturnWatchAlarm(route);
 }
@@ -2649,6 +2727,17 @@ async function ctbHandleReturnJob(message, sender) {
 
   const receivedStage = message.runStage || '';
 
+  ctbTraceBackground('job_link_request',{
+    route:ctbTraceRoute(route),
+    receivedStage:/^[0-9]+(?:-[0-9]+){1,2}$/.test(receivedStage)
+      ? receivedStage : '',
+    incomingJobId:message.jobId,
+    senderTabId:sender?.tab?.id,
+    proofVerified,
+    proofPresent:!!message.sendProof,
+    uncertain:!!route.uncertainSendAt
+  });
+
   if (
     !['sending','awaiting_job'].includes(route.status)
   ) return {
@@ -2671,18 +2760,8 @@ async function ctbHandleReturnJob(message, sender) {
     return {ok:false,error:'Job 연결 대기 시간 초과'};
   }
 
-  const acknowledgedUnlinked = routes.some(item =>
-    item.token !== route.token &&
-    ctbSameJobChannel(item,route) &&
-    !item.jobId &&
-    item.status === 'cancelled' &&
-    item.phase === 'panel_error_acknowledged'
-  );
-
   if (
-    (!receivedStage ||
-     route.uncertainSendAt ||
-     acknowledgedUnlinked) &&
+    (!receivedStage || route.uncertainSendAt) &&
     !proofVerified
   ) return {
     ok:false,ignored:true,reason:'send_proof_pending'
@@ -2695,6 +2774,12 @@ async function ctbHandleReturnJob(message, sender) {
     route,routes,message.jobId,effectiveStage,
     proofVerified
   );
+
+  ctbTraceBackground('job_link_decision',{
+    route:ctbTraceRoute(route),
+    incomingJobId:message.jobId,
+    reason:blockReason || 'accepted'
+  });
 
   if (blockReason) return {
     ok:false,ignored:true,reason:blockReason,error:''
@@ -5136,3 +5221,5 @@ if (chrome.notifications && chrome.notifications.onClicked) {
  focusBridgeNotificationTab(notificationId);
  });
 }
+
+importScripts('discovery.js');

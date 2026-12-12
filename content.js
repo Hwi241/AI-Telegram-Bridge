@@ -6,7 +6,7 @@ window.__AI_TELEGRAM_BRIDGE_CONTENT_LOADED__ = true;
 
 // content.js v5.0
 // Claude, ChatGPT, Gemini, Telegram 범용 지원
-const CTB_RUNTIME_BUILD = '079-2-test';
+const CTB_RUNTIME_BUILD = '080-4-test';
 
 console.log(
   '[CTB] content runtime ' +
@@ -4817,19 +4817,47 @@ function ctbReadRunStage(text) {
 
 function ctbReadJobStage(text) {
   const lines = String(text || '')
-    .split(/\r?\n/)
+    .split(String.fromCharCode(10))
     .map(line => line.trim())
     .filter(Boolean);
 
-  const indexes = lines.map((line, index) =>
-    /^Job:\s*J\d{4,}-\d{6}-\d{2}$/.test(line)
-      ? index : -1
+  const indexes = lines.map((line,index) =>
+    line.startsWith('Job:') &&
+    /^J[0-9]{4,}-[0-9]{6}-[0-9]{2}$/.test(
+      line.slice(4).trimStart()
+    ) ? index : -1
   ).filter(index => index >= 0);
 
   if (indexes.length !== 1) return '';
 
-  return lines[indexes[0] + 1]
-    ?.match(/^RUN\s+·\s+(\d+(?:-\d+){1,2})$/)?.[1] || '';
+  const next = lines[indexes[0]+1] || '';
+  let stage = '';
+
+  if (next === 'RUN') {
+    const header = lines[indexes[0]+2] || '';
+    const end = header.indexOf(']');
+
+    if (!header.startsWith('[') || end < 0) return '';
+
+    const tail = header.slice(end+1);
+    if (tail && tail === tail.trimStart()) return '';
+
+    stage = header.slice(1,end);
+  } else {
+    const parts = next.split('·');
+
+    if (
+      parts.length !== 2 ||
+      parts[0].trim() !== 'RUN' ||
+      parts[0] === parts[0].trimEnd() ||
+      parts[1] === parts[1].trimStart()
+    ) return '';
+
+    stage = parts[1].trim();
+  }
+
+  return /^[0-9]+(?:-[0-9]+){1,2}$/.test(stage)
+    ? stage : '';
 }
 
 function ctbPendingJobNumericId(entry) {
@@ -5355,6 +5383,137 @@ function ctbReportDispatchFail(probes, reason) {
   ctbReportDispatchState.ownerJobId = '';
 }
 
+const CTB_TRACE_KEY = 'ctb_trace_v2';
+
+function ctbTraceRead() {
+  try {
+    const data = JSON.parse(
+      sessionStorage.getItem(CTB_TRACE_KEY) || '{}'
+    );
+    return {
+      events:Array.isArray(data.events)
+        ? data.events.slice(-120) : [],
+      lastFailure:data.lastFailure || null
+    };
+  } catch {
+    return {events:[],lastFailure:null};
+  }
+}
+
+function ctbTrace(event,detail,failure=false) {
+  try {
+    const data = ctbTraceRead();
+    const item = {at:Date.now(),event,...detail};
+    data.events.push(item);
+    data.events = data.events.slice(-120);
+    if (failure) data.lastFailure = item;
+    sessionStorage.setItem(
+      CTB_TRACE_KEY,JSON.stringify(data)
+    );
+  } catch {}
+}
+
+function ctbTraceJob(value) {
+  return /^J[0-9]{4,}-[0-9]{6}-[0-9]{2}$/.test(value || '')
+    ? value : '';
+}
+
+function ctbTraceStage(value) {
+  return /^[0-9]+(?:-[0-9]+){1,2}$/.test(value || '')
+    ? value : '';
+}
+
+function ctbTraceProbe(probe) {
+  return probe ? {
+    stage:ctbTraceStage(probe.runStage),
+    jobId:ctbTraceJob(probe.jobId),
+    active:!!probe.active,
+    status:probe.status,
+    confirmed:!!probe.jobConfirmed,
+    begin:!!probe.beginSeen,
+    ready:!!probe.readySeen,
+    beginSequence:probe.beginSequence || '',
+    readySequence:probe.readySequence || '',
+    bounded:!!probe.boundedOnly,
+    pendingSend:!!probe.pendingSend,
+    foreignJob:ctbTraceJob(probe.foreignReport?.jobId),
+    foreignDuringOwnReport:!!probe.foreignDuringOwnReport,
+    candidates:probe.candidates?.length || 0
+  } : null;
+}
+
+function ctbTraceDispatch() {
+  return {
+    ownerJobId:ctbTraceJob(ctbReportDispatchState.ownerJobId),
+    blockedJobId:ctbTraceJob(ctbReportDispatchState.blockedJobId),
+    probes:Array.from(new Set(ctbReportProbes.values()))
+      .slice(-30).map(ctbTraceProbe)
+  };
+}
+
+function ctbTraceHeader(source) {
+  const lines = String(source || '')
+    .split(String.fromCharCode(10))
+    .map(line=>line.trim()).filter(Boolean);
+
+  const index = lines.findIndex(line =>
+    line.startsWith('Job:') &&
+    ctbTraceJob(line.slice(4).trim())
+  );
+
+  const shape = line => Array.from(
+    String(line || '').slice(0,48)
+  ).map(ch=>{
+    if ('RUN·[]-'.includes(ch)) return ch;
+    if (ch >= '0' && ch <= '9') return '#';
+    if (!ch.trim()) return ' ';
+    if ([8203,65279,160].includes(ch.charCodeAt(0)))
+      return '<U'+ch.charCodeAt(0)+'>';
+    return '?';
+  }).join('');
+
+  const next = lines[index+1] || '';
+  const after = lines[index+2] || '';
+  const end = after.indexOf(']');
+
+  return {
+    parsedStage:ctbTraceStage(ctbReadJobStage(source)),
+    runShape:shape(next),
+    nextLineShape:shape(after),
+    bracketStage:after.startsWith('[') && end>0
+      ? ctbTraceStage(after.slice(1,end)) : '',
+    queued:lines.includes('Status: QUEUED')
+  };
+}
+
+function ctbTraceStopReason(message) {
+  const reasons = [
+    ['서로 다른 Job 보고서 중첩','different_job_overlap'],
+    ['보고서 소유 작업 중복','multiple_report_owners'],
+    ['완료보고 소유 Job 불일치','ready_owner_mismatch'],
+    ['BEGIN/READY Job 불일치','begin_ready_job_mismatch'],
+    ['보고서 제어 신호 중복','duplicate_control_signal'],
+    ['Job 보고 구간 중첩','foreign_report_overlap'],
+    ['보고 도중 다른 Job','foreign_during_report'],
+    ['보고 시작 Job ID 불일치','begin_job_mismatch'],
+    ['보고 시작 R번호 불일치','begin_sequence_mismatch'],
+    ['종료 신호 Job ID 불일치','ready_job_mismatch'],
+    ['BEGIN/READY R번호 불일치','sequence_mismatch'],
+    ['Job 등록 확인 실패','job_registration_failed'],
+    ['Job 연결 증거 부족','send_proof_missing'],
+    ['Telegram 채팅이 변경됨','telegram_chat_changed'],
+    ['완료보고 결합 실패','report_merge_failed'],
+    ['보고서 복원 미확인','report_recovery_failed'],
+    ['수집 상한 초과','report_limit'],
+    ['이전 RUN 종료','latest_run_replaced'],
+    ['자동전달 취소','cancelled'],
+    ['감지 예약 취소','cancelled']
+  ];
+  return reasons.find(item =>
+    String(message || '').includes(item[0])
+  )?.[1] || 'other';
+}
+
 function ctbObserveRegisteredReportProbes(descriptor) {
   const active = Array.from(
     new Set(ctbReportProbes.values())
@@ -5390,6 +5549,16 @@ function ctbObserveRegisteredReportProbes(descriptor) {
       new Set(ctbReportProbes.values())
     ).find(probe => probe.jobId === jobId);
 
+    ctbTrace('job_seen',{
+      jobId:ctbTraceJob(jobId),
+      messageOrder:descriptor.order,
+      registered:!!registered,
+      known:ctbReportDispatchState.knownJobIds.has(jobId),
+      rejected:ctbReportDispatchState.rejectedJobIds.has(jobId),
+      header:ctbTraceHeader(source),
+      ...ctbTraceDispatch()
+    });
+
     if (registered) {
       if (registered.active) {
         ctbReportProbeObserve(
@@ -5409,17 +5578,42 @@ function ctbObserveRegisteredReportProbes(descriptor) {
 
     const stage = ctbReadJobStage(source);
 
+    const decisions = [];
     const pending = active.filter(probe => {
-      if (!probe.active || probe.jobId) return false;
+      if (!probe.active || probe.jobId) {
+        decisions.push({
+          probe:ctbTraceProbe(probe),
+          reason:'already_registered_or_inactive'
+        });
+        return false;
+      }
 
       if (!stage) {
         const proof = ctbPendingSendProof(probe);
+
+        decisions.push({
+          probe:ctbTraceProbe(probe),
+          reason:'missing_parsed_stage',
+          proofPresent:!!proof,
+          proofJobId:ctbTraceJob(proof?.jobId),
+          proofJobMatches:proof?.jobId === jobId,
+          proofMessageMatches:
+            proof?.recoveryAnchor?.key === descriptor.key
+        });
 
         return (
           proof?.jobId === jobId &&
           proof?.recoveryAnchor?.key === descriptor.key
         );
       }
+
+      decisions.push({
+        probe:ctbTraceProbe(probe),
+        reason:probe.runStage
+          ? (probe.runStage === stage
+            ? 'stage_match' : 'stage_mismatch')
+          : 'legacy_stage_selection'
+      });
 
       return probe.runStage
         ? probe.runStage === stage
@@ -5429,6 +5623,14 @@ function ctbObserveRegisteredReportProbes(descriptor) {
             other.runStage === stage
           );
     });
+
+    ctbTrace('job_match',{
+      jobId:ctbTraceJob(jobId),
+      receivedStage:ctbTraceStage(stage),
+      messageOrder:descriptor.order,
+      matchedCount:pending.length,
+      decisions
+    },pending.length !== 1);
 
     if (pending.length !== 1) {
       ctbDiagEvent(
@@ -5483,6 +5685,17 @@ function ctbObserveRegisteredReportProbes(descriptor) {
 
   const begin = parsed.beginSignals[0] || null;
   const ready = parsed.readySignals[0] || null;
+
+  if (begin || ready) {
+    ctbTrace('report_signal',{
+      begin,ready,
+      messageOrder:descriptor.order,
+      emptyOwnerMatchesPending:
+        !ctbReportDispatchState.ownerJobId &&
+        active.some(probe=>!probe.jobId),
+      ...ctbTraceDispatch()
+    });
+  }
 
   // 다른 미등록 Job의 보고서가 끝날 때까지
   // 본문을 어떤 수집기에도 전달하지 않는다.
@@ -5910,6 +6123,13 @@ function ctbReportProbeStop(
   type,
   probe = ctbReportProbe
 ) {
+  ctbTrace('probe_stop',{
+    status,
+    reason:ctbTraceStopReason(message),
+    probe:ctbTraceProbe(probe),
+    ...ctbTraceDispatch()
+  },status === 'ambiguous' || status === 'timeout');
+
   probe.active = false;
   probe.status = status;
   ctbDiagEvent('probe',status);
@@ -6487,6 +6707,17 @@ function ctbReportProbeObserve(
         }, function(result) {
           const runtimeError = chrome.runtime.lastError;
 
+          ctbTrace('job_registration_result',{
+            jobId:ctbTraceJob(nextJobId),
+            stage:ctbTraceStage(runStage),
+            ok:result?.ok === true,
+            ignored:result?.ignored === true,
+            runtimeError:!!runtimeError,
+            reason:CTB_DIAG_CODES.job.includes(result?.reason)
+              ? result.reason : '',
+            probe:ctbTraceProbe(probe)
+          },result?.ok !== true || !!runtimeError);
+
           ctbDiagEvent(
             'job',
             result?.ignored
@@ -6610,6 +6841,15 @@ probe.seen.delete(descriptor.key);
 
   const beginSignal = parsed.beginSignals[0] || null;
   const readySignal = parsed.readySignals[0] || null;
+
+  if (beginSignal || readySignal) {
+    ctbTrace('probe_signal',{
+      begin:beginSignal,
+      ready:readySignal,
+      messageOrder:descriptor.order,
+      probe:ctbTraceProbe(probe)
+    });
+  }
 
   const jobDisposition =
     ctbReportProbeClassifyJobSignals(
@@ -14890,6 +15130,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
             stage:/^\d+(?:-\d+){1,2}$/.test(probe.runStage || '')
               ? probe.runStage : '',
             hasJob:!!probe.jobId,
+            jobId:ctbTraceJob(probe.jobId),
             confirmed:!!probe.jobConfirmed,
             begin:!!probe.beginSeen,
             ready:!!probe.readySeen,
@@ -14897,7 +15138,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
             candidates:probe.candidates.length
           }))
         : [],
-      events:ctbDiagRead()
+      events:ctbDiagRead(),
+      trace:ctbTraceRead()
     });
 
     return true;

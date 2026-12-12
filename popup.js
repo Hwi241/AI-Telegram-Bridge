@@ -533,7 +533,8 @@ function ctbInitErrorReport() {
       const data = await chrome.storage.local.get([
         'bridge_auto_return_routes',
         'bridge_initial_auto_run_v1',
-        'bridge_gpt_auto_refresh_v1'
+        'bridge_gpt_auto_refresh_v1',
+        'ctb_background_trace_v2'
       ]);
 
       const tabs = await chrome.tabs.query({
@@ -597,6 +598,14 @@ function ctbInitErrorReport() {
         errorCategory:ctbReportErrorCategory(route.error),
         hasDiagnostic:!!route.diagnostic,
         hasJob:!!route.jobId,
+        jobId:/^J[0-9]{4,}-[0-9]{6}-[0-9]{2}$/.test(route.jobId || '')
+          ? route.jobId : '',
+        uncertain:!!route.uncertainSendAt,
+        completedAt:route.completedAt || 0,
+        diagnosticCode:
+          /^(telegram|gpt|job|report)_[a-z0-9_]{1,80}$/
+            .test(route.diagnostic || '')
+          ? route.diagnostic : '',
         recovery:!!route.recoveryUserKey,
         bounded:!!route.boundedOnly,
         cancelledJobReconciled:
@@ -608,7 +617,9 @@ function ctbInitErrorReport() {
       }));
 
       output.value = JSON.stringify({
-        reportVersion:1,
+        reportVersion:2,
+        backgroundTrace:Array.isArray(data.ctb_background_trace_v2)
+          ? data.ctb_background_trace_v2.slice(-120) : [],
         generatedAt:new Date().toISOString(),
         initialAuto:
           data.bridge_initial_auto_run_v1?.enabled === true,
