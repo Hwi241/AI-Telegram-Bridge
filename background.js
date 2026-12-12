@@ -1954,7 +1954,7 @@ function ctbReadRunStage(text) {
     .replace(/\u200b/g,'')
     .replace(/^\ufeff/,'')
     .match(
-      /^[ \t]*\/run[ \t]*\n[ \t\n]*\[(\d+-\d+)\]/
+      /^[ \t]*\/run[ \t]*\n[ \t\n]*(?:REQUEST_ID:[ \t]*[A-Za-z0-9-]+[ \t]*\n[ \t\n]*)?\[(\d+(?:-\d+){1,2})\]/
     )?.[1] || '';
 }
 
@@ -2039,7 +2039,7 @@ function ctbReconcileCancelledJobs(existing,newRoute) {
       item.runStage !== sourceStage
     ) continue;
 
-    if (expected !== received) continue;
+    if (received && expected !== received) continue;
 
     const olderUnresolved = result.some(other =>
       other.token !== item.token &&
@@ -2070,7 +2070,7 @@ function ctbReconcileCancelledJobs(existing,newRoute) {
 }
 
 function ctbJobLinkBlockReason(
-  route,routes,jobId,stage
+  route,routes,jobId,stage,proofVerified = false
 ) {
   const others = routes.filter(item =>
     item.token !== route.token &&
@@ -2092,7 +2092,13 @@ function ctbJobLinkBlockReason(
   ) return 'stage_mismatch';
 
   const unresolved =
-    others.filter(ctbUnlinkedJobRoute);
+    others.filter(ctbUnlinkedJobRoute).filter(item =>
+      !(proofVerified &&
+        item.status === 'cancelled' &&
+        item.phase === 'panel_error_acknowledged' &&
+        Number(item.updatedAt || 0) <=
+          Number(route.createdAt || 0))
+    );
 
   if (!unresolved.length) return '';
 
@@ -2217,7 +2223,7 @@ async function ctbWriteReturnRoute(route) {
       const enriched =
         !item.runStage &&
         route.legacyStageTokens?.includes(item.token) &&
-        /^\d+-\d+$/.test(hint || '')
+        /^\d+(?:-\d+){1,2}$/.test(hint || '')
           ? {...item, runStage: hint}
           : item;
 
@@ -2374,6 +2380,22 @@ async function ctbHandleReturnWatchAlarm(
   }
 
   for (const route of routes) {
+    if (
+      route.status === 'awaiting_job' &&
+      route.uncertainSendAt &&
+      Date.now()-route.uncertainSendAt >= 90000
+    ) {
+      await ctbChangeReturnRoute(
+        route.token,['awaiting_job'],{
+          status:'ambiguous',
+          phase:'telegram_send_unconfirmed',
+          error:'Telegram Job 등록 대기 시간 초과',
+          uncertainSendProof:null
+        }
+      );
+      continue;
+    }
+
     if (route.status === 'awaiting_gpt') {
       await ctbTryRestoreGptChain(route);
       continue;
@@ -2569,6 +2591,35 @@ function ctbValidateTelegramRecoveryAnchor(anchor) {
   };
 }
 
+function ctbUncertainJobProofMatches(route,message,proof) {
+  const anchor = ctbValidateTelegramRecoveryAnchor(
+    message.recoveryAnchor
+  );
+
+  const confirmed = ctbValidateTelegramRecoveryAnchor(
+    proof?.recoveryAnchor
+  );
+
+  return !!(
+    anchor &&
+    confirmed &&
+    route.telegramChatKey === anchor.chatKey &&
+    confirmed.chatKey === anchor.chatKey &&
+    confirmed.key === anchor.key &&
+    confirmed.order === anchor.order &&
+    proof.jobId === message.jobId &&
+    proof.jobStage === (message.runStage || '') &&
+    (!route.runStage ||
+      proof.sourceStage === route.runStage) &&
+    (!proof.jobStage ||
+      !proof.sourceStage ||
+      proof.sourceStage === proof.jobStage) &&
+    Number.isSafeInteger(proof.outgoingOrder) &&
+    proof.outgoingOrder > 0 &&
+    proof.outgoingOrder < anchor.order
+  );
+}
+
 async function ctbHandleReturnJob(message, sender) {
   const route = await ctbReadReturnRoute(message.token);
 
@@ -2586,24 +2637,68 @@ async function ctbHandleReturnJob(message, sender) {
     return { ok: true };
   }
 
-  const blockReason =
-    !['sending','awaiting_job'].includes(route.status)
-      ? 'route_inactive'
-      : ctbJobLinkBlockReason(
-          route,
-          await ctbReadReturnRoutes(),
-          message.jobId,
-          message.runStage || ''
-        );
+  const routes = await ctbReadReturnRoutes();
 
-  if (blockReason) {
-    return {
-      ok: false,
-      ignored: true,
-      reason: blockReason,
-      error: ''
-    };
+  const proofVerified =
+    ctbUncertainJobProofMatches(
+      route,message,message.sendProof
+    ) ||
+    ctbUncertainJobProofMatches(
+      route,message,route.uncertainSendProof
+    );
+
+  const receivedStage = message.runStage || '';
+
+  if (
+    !['sending','awaiting_job'].includes(route.status)
+  ) return {
+    ok:false,ignored:true,reason:'route_inactive'
+  };
+
+  if (
+    route.uncertainSendAt &&
+    Date.now()-route.uncertainSendAt >= 90000
+  ) {
+    await ctbChangeReturnRoute(
+      route.token,['awaiting_job'],{
+        status:'ambiguous',
+        phase:'telegram_send_unconfirmed',
+        error:'Telegram Job 등록 대기 시간 초과',
+        uncertainSendProof:null
+      }
+    );
+
+    return {ok:false,error:'Job 연결 대기 시간 초과'};
   }
+
+  const acknowledgedUnlinked = routes.some(item =>
+    item.token !== route.token &&
+    ctbSameJobChannel(item,route) &&
+    !item.jobId &&
+    item.status === 'cancelled' &&
+    item.phase === 'panel_error_acknowledged'
+  );
+
+  if (
+    (!receivedStage ||
+     route.uncertainSendAt ||
+     acknowledgedUnlinked) &&
+    !proofVerified
+  ) return {
+    ok:false,ignored:true,reason:'send_proof_pending'
+  };
+
+  const effectiveStage = receivedStage ||
+    (proofVerified ? route.runStage || '' : '');
+
+  const blockReason = ctbJobLinkBlockReason(
+    route,routes,message.jobId,effectiveStage,
+    proofVerified
+  );
+
+  if (blockReason) return {
+    ok:false,ignored:true,reason:blockReason,error:''
+  };
 
   const updated = await ctbChangeReturnRoute(
     message.token,
@@ -2611,6 +2706,9 @@ async function ctbHandleReturnJob(message, sender) {
       {
         status: 'awaiting_result',
         jobId: message.jobId,
+        uncertainSendAt:0,
+        uncertainSendProof:null,
+        error:'',
         phase: 'waiting_begin_or_ready',
         jobRecoveryAnchor:
           ctbValidateTelegramRecoveryAnchor(
@@ -2806,6 +2904,15 @@ function ctbPanelLatestRoutes(
   });
 }
 
+function ctbPanelErrorCanAcknowledge(route) {
+  return !!route && (
+    route.status === 'ambiguous' ||
+    route.status === 'delivery_failed' ||
+    (route.status === 'awaiting_gpt' &&
+     route.phase === 'chain_dispatch_failed')
+  );
+}
+
 async function ctbRecoverPanelAutomation(
   message,sender
 ) {
@@ -2835,10 +2942,7 @@ async function ctbRecoverPanelAutomation(
   let issues = 0;
 
   for (const route of related) {
-    if (
-      route.status === 'ambiguous' ||
-      route.status === 'delivery_failed'
-    ) {
+    if (ctbPanelErrorCanAcknowledge(route)) {
       issues++;
       continue;
     }
@@ -2921,7 +3025,11 @@ async function ctbRecoverPanelAutomation(
     }
   }
 
-  const route = related[0];
+  const errors = related.filter(
+    ctbPanelErrorCanAcknowledge
+  );
+  const route = errors.length === 1
+    ? errors[0] : related[0];
 
   return {
     ok:true,
@@ -2933,17 +3041,7 @@ async function ctbRecoverPanelAutomation(
           ? 'recovered'
           : 'idle',
 
-    acknowledge:
-      !!ctbReturnConversationUrl(url) &&
-      related.length === 1 &&
-      !!route.jobId &&
-      (
-        (
-          route.status === 'ambiguous' &&
-          route.phase === 'gpt_send_unconfirmed'
-        ) ||
-        route.status === 'delivery_failed'
-      ),
+    acknowledge:errors.length === 1,
 
     routeId:route.routeId,
     updatedAt:route.updatedAt
@@ -2957,26 +3055,23 @@ async function ctbAcknowledgePanelError(
 
   if (
     sender.frameId !== 0 ||
-    !ctbReturnConversationUrl(url)
+    (!ctbReturnConversationUrl(url) &&
+     !isTelegramDestinationUrl(url))
   ) return {ok:false};
 
-  const [route] = ctbPanelLatestRoutes(
+  const routes = ctbPanelLatestRoutes(
     await ctbReadReturnRoutes(),
-    sender.tab.id,url,''
+    sender.tab.id,url,message.chatKey || ''
+  );
+
+  const route = routes.find(item =>
+    item.routeId === message.routeId
   );
 
   if (
     !route ||
-    route.routeId !== message.routeId ||
-    route.updatedAt !== message.updatedAt ||
-    !route.jobId ||
-    !(
-      (
-        route.status === 'ambiguous' &&
-        route.phase === 'gpt_send_unconfirmed'
-      ) ||
-      route.status === 'delivery_failed'
-    )
+route.updatedAt !== message.updatedAt ||
+    !ctbPanelErrorCanAcknowledge(route)
   ) return {ok:false};
 
   const updated = await ctbChangeReturnRoute(
@@ -2985,6 +3080,8 @@ async function ctbAcknowledgePanelError(
     {
       status:'cancelled',
       phase:'panel_error_acknowledged',
+      uncertainSendAt:0,
+      uncertainSendProof:null,
       error:'',
       diagnostic:'',
       completedAt:Date.now()
@@ -4194,12 +4291,23 @@ async function handleAiToTelegramImpl(
       ctbTransferNow() - telegramStartedAt;
 
     if (returnRoute) {
+      const retained =
+        result?.jobWatchRetained === true &&
+        result?.sendAttempted === true &&
+        result?.uncertain === true;
+
       await ctbChangeReturnRoute(
         returnRoute.token,
         ['sending'],
         {
+          ...(retained ? {
+            phase:'telegram_send_waiting_job',
+            uncertainSendAt:Date.now(),
+            uncertainSendProof:result.sendProof || null
+          } : {}),
           status:
-            result?.ok === true && result?.sent === true
+            retained ||
+            (result?.ok === true && result?.sent === true)
               ? 'awaiting_job'
               : 'ambiguous',
           error:

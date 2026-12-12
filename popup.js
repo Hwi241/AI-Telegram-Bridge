@@ -590,7 +590,7 @@ function ctbInitErrorReport() {
       ).slice(0,40).map(route => ({
         sourceTabId:route.sourceTabId,
         telegramTabId:route.telegramTabId,
-        stage:/^\d+-\d+$/.test(route.runStage || '')
+        stage:/^\d+(?:-\d+){1,2}$/.test(route.runStage || '')
           ? route.runStage : '',
         status:route.status,
         phase:route.phase,
