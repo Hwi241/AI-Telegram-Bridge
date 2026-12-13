@@ -6,7 +6,7 @@ window.__AI_TELEGRAM_BRIDGE_CONTENT_LOADED__ = true;
 
 // content.js v5.0
 // Claude, ChatGPT, Gemini, Telegram 범용 지원
-const CTB_RUNTIME_BUILD = '081-6-test';
+const CTB_RUNTIME_BUILD = '081-8-test';
 
 console.log(
   '[CTB] content runtime ' +
@@ -5758,6 +5758,7 @@ function ctbObserveRegisteredReportProbes(descriptor) {
   }
 
   const owner = active.find(probe =>
+    !!probe.jobId &&
     probe.jobId ===
     ctbReportDispatchState.ownerJobId
   ) || collecting[0] || null;
