@@ -2409,32 +2409,15 @@ async function ctbTryRestoreGptChain(route) {
   }
 }
 
-function ctbCanRestoreTelegramRoute(route, routes) {
-  if (
-    route?.status !== 'awaiting_result' ||
-    !ctbValidateTelegramRecoveryAnchor(
-      route.jobRecoveryAnchor
-    ) ||
-    !/^J\d{4,}-\d{6}-\d{2}$/.test(route.jobId || '')
-  ) {
-    return false;
-  }
-
-  const active = routes.filter(function(item) {
-    return (
-      item.telegramTabId === route.telegramTabId &&
-      [
-        'sending',
-        'awaiting_job',
-        'awaiting_result',
-        'delivering'
-      ].includes(item.status)
-    );
-  });
-
+function ctbCanRestoreTelegramRoute(route) {
   return (
-    active.length === 1 &&
-    active[0].token === route.token
+    route?.status === 'awaiting_result' &&
+    !!ctbValidateTelegramRecoveryAnchor(
+      route.jobRecoveryAnchor
+    ) &&
+    route.jobRecoveryAnchor.chatKey ===
+      route.telegramChatKey &&
+    /^J\d{4,}-\d{6}-\d{2}$/.test(route.jobId || '')
   );
 }
 
@@ -2511,7 +2494,7 @@ async function ctbHandleReturnWatchAlarm(
           action: 'ctbAutoReturnWatch',
           token: route.token,
           recoveryRoute:
-            ctbCanRestoreTelegramRoute(route, allRoutes)
+            ctbCanRestoreTelegramRoute(route)
               ? {
                   token: route.token,
                   status: route.status,

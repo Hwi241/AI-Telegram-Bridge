@@ -6,7 +6,7 @@ window.__AI_TELEGRAM_BRIDGE_CONTENT_LOADED__ = true;
 
 // content.js v5.0
 // Claude, ChatGPT, Gemini, Telegram 범용 지원
-const CTB_RUNTIME_BUILD = '080-15-test';
+const CTB_RUNTIME_BUILD = '081-1-test';
 
 console.log(
   '[CTB] content runtime ' +
@@ -6310,159 +6310,130 @@ function ctbTelegramRecoveryMessageId(entry) {
   return entry.order;
 }
 
-function ctbReadTelegramRecoveryRange(
-  entries,
-  route
-) {
+function ctbReadTelegramRecoveryRange(entries,route) {
   const anchor = route?.jobRecoveryAnchor;
-
-  const blocked = function(error) {
-    return {
-      ok: false,
-      ready: false,
-      error: error
-    };
-  };
+  const fail = error => ({
+    ok:false,ready:false,error
+  });
 
   if (
     !anchor ||
     !/^J\d{4,}-\d{6}-\d{2}$/.test(route.jobId || '') ||
     ctbTelegramRecoveryMessageId(anchor) === null
-  ) {
-    return blocked('recovery_anchor_invalid');
+  ) return fail('recovery_anchor_invalid');
+
+  const originals = entries.filter(
+    entry => entry.key === anchor.key
+  );
+
+  if (originals.length > 1) {
+    return fail('recovery_anchor_duplicate');
   }
 
-  const indexes = [];
+  if (originals.length === 1) {
+    const original = originals[0];
 
-  entries.forEach(function(entry, index) {
-    if (entry.key === anchor.key) {
-      indexes.push(index);
-    }
-  });
-
-  if (indexes.length !== 1) {
-    return blocked('recovery_anchor_unavailable');
+    if (
+      original.outgoing ||
+      ctbTelegramRecoveryMessageId(original) !==
+        anchor.order ||
+      !normalizeBridgeText(original.text)
+        .split('\n')
+        .some(line =>
+          line.trim() === 'Job: ' + route.jobId
+        )
+    ) return fail('recovery_anchor_mismatch');
   }
 
-  const index = indexes[0];
-  const original = entries[index];
-
-  const hasJobLine = normalizeBridgeText(
-    original.text
-  ).split('\n').some(function(line) {
-    return line.trim() === 'Job: ' + route.jobId;
-  });
-
-  if (
-    original.outgoing ||
-    !hasJobLine ||
-    ctbTelegramRecoveryMessageId(original) !== anchor.order
-  ) {
-    return blocked('recovery_anchor_mismatch');
-  }
-
-  let previousId = anchor.order;
+  let previousId = null;
   let sequence = '';
   let totalLength = 0;
-
   const report = [];
 
-  for (let i = index + 1; i < entries.length; i++) {
-    const entry = entries[i];
+  for (const entry of entries) {
     const id = ctbTelegramRecoveryMessageId(entry);
 
-    // 누락되거나 순서가 불명확한 보고서는 복원 금지.
-    if (id === null || id !== previousId + 1) {
-      return blocked('recovery_message_gap');
-    }
+    if (!sequence && (
+      id === null ||
+      id <= anchor.order ||
+      entry.outgoing
+    )) continue;
 
-    previousId = id;
-
-    if (entry.outgoing || !entry.text?.trim()) {
-      return blocked('recovery_message_boundary_changed');
-    }
-
-    const lines = normalizeBridgeText(
-      entry.text
-    ).split('\n');
-
-    const jobLines = lines.filter(line =>
-      /^Job:\s*J\d{4,}-\d{6}-\d{2}$/.test(line.trim())
+    const parsed = ctbReportProbeParseMessage(
+      entry.text || ''
     );
 
-    if (jobLines.length && (
-      sequence ||
-      jobLines.some(line =>
-        line.trim() !== 'Job: '+route.jobId
-      )
-    )) {
-      return blocked('recovery_other_job_detected');
-    }
+    const ownBegin = parsed.beginSignals.find(
+      signal => signal.jobId === route.jobId
+    );
 
-    const parsed =
-      ctbReportProbeParseMessage(entry.text);
+    const ownReady = parsed.readySignals.find(
+      signal => signal.jobId === route.jobId
+    );
 
-    if (
-      parsed.beginSignals.length > 1 ||
-      parsed.readySignals.length > 1
-    ) {
-      return blocked('recovery_duplicate_signal');
-    }
-
-    const begin = parsed.beginSignals[0] || null;
-    const ready = parsed.readySignals[0] || null;
-
-    if (
-      (begin && begin.jobId !== route.jobId) ||
-      (ready && ready.jobId !== route.jobId)
-    ) {
-      return blocked('recovery_foreign_job_signal');
-    }
-
-    if (begin) {
-      if (sequence) {
-        return blocked('recovery_duplicate_begin');
+    if (!sequence) {
+      if (!ownBegin) {
+        if (ownReady) {
+          return fail('recovery_begin_missing');
+        }
+        continue;
       }
-
-      sequence = begin.sequence;
+      sequence = ownBegin.sequence;
+    } else {
+      if (
+        id === null ||
+        id !== previousId + 1 ||
+        ownBegin
+      ) return fail('recovery_message_gap');
     }
 
-    if (ready && !sequence) {
-      return blocked('recovery_begin_missing');
-    }
+    if (
+      entry.outgoing ||
+      !entry.text?.trim() ||
+      parsed.beginSignals.length > 1 ||
+      parsed.readySignals.length > 1 ||
+      parsed.beginSignals.some(
+        signal => signal.jobId !== route.jobId
+      ) ||
+      parsed.readySignals.some(
+        signal => signal.jobId !== route.jobId
+      ) ||
+      normalizeBridgeText(entry.text)
+        .split('\n')
+        .some(line =>
+          /^Job:\s*J\d{4,}-\d{6}-\d{2}$/
+            .test(line.trim())
+        )
+    ) return fail('recovery_report_boundary_invalid');
 
-    if (!sequence) continue;
-
+    previousId = id;
     report.push(entry);
     totalLength += entry.text.length;
 
     if (
       report.length > CTB_REPORT_PROBE_MAX_CANDIDATES ||
       totalLength > CTB_REPORT_PROBE_MAX_TEXT_LENGTH
-    ) {
-      return blocked('recovery_report_limit');
-    }
+    ) return fail('recovery_report_limit');
 
-    if (ready) {
-      if (ready.sequence !== sequence) {
-        return blocked('recovery_sequence_mismatch');
+    if (ownReady) {
+      if (ownReady.sequence !== sequence) {
+        return fail('recovery_sequence_mismatch');
       }
 
       return {
-        ok: true,
-        ready: true,
-        entries: report,
-        sequence: sequence
+        ok:true,
+        ready:true,
+        entries:report,
+        sequence
       };
     }
   }
 
-  // 아직 보고가 끝나지 않았으면 다음 alarm에서 재확인.
   return {
-    ok: true,
-    ready: false,
-    entries: [],
-    sequence: sequence
+    ok:true,
+    ready:false,
+    entries:[],
+    sequence
   };
 }
 
@@ -6509,9 +6480,7 @@ function ctbRestoreTelegramReport(route) {
       previous.jobId !== route.jobId ||
       previous.status === 'ready_detected' ||
       previous.status === 'cancelled'
-    )) ||
-    Array.from(ctbReportProbes.values())
-      .some(probe => probe !== previous && probe.active)
+    ))
   ) {
     return {
 ok:false,
