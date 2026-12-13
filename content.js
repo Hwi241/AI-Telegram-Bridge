@@ -6,7 +6,7 @@ window.__AI_TELEGRAM_BRIDGE_CONTENT_LOADED__ = true;
 
 // content.js v5.0
 // Claude, ChatGPT, Gemini, Telegram 범용 지원
-const CTB_RUNTIME_BUILD = '084-1-test';
+const CTB_RUNTIME_BUILD = '085-1-test';
 const ctbTelegramRefreshDocumentId =
   Math.random().toString(36).slice(2) +
   Date.now().toString(36);
@@ -4967,10 +4967,24 @@ function ctbPersistPendingJobAnchor(
     !probe?.routeToken ||
     !probe.active ||
     probe.jobConfirmed ||
-    probe.chatKey !== telegram_getCurrentChatKey() ||
-    !baseline?.lastKey
+    probe.chatKey !== telegram_getCurrentChatKey()
   ) {
     return false;
+  }
+
+  const trace = reason => {
+    if (probe.pendingAnchorDiagnostic !== reason) {
+      probe.pendingAnchorDiagnostic = reason;
+      ctbTrace('pending_job_anchor', {
+        reason,
+        stage:ctbTraceStage(probe.runStage)
+      });
+    }
+    return false;
+  };
+
+  if (!baseline?.lastKey) {
+    return trace('baseline_missing');
   }
 
   const entries = telegram_getOutgoingBubbleEntries();
@@ -4981,7 +4995,9 @@ function ctbPersistPendingJobAnchor(
     )
     .filter(index => index >= 0);
 
-  if (indexes.length !== 1) return false;
+  if (indexes.length !== 1) {
+    return trace('baseline_not_unique');
+  }
 
   const previous = entries[indexes[0]];
   const newer = entries.slice(indexes[0]+1);
@@ -4989,18 +5005,55 @@ function ctbPersistPendingJobAnchor(
   let lastId = ctbPendingJobNumericId(previous);
 
   if (lastId === null || !newer.length) {
-    return false;
+    return trace('outgoing_not_ready');
   }
+
+  let allEntries = null;
 
   for (let i=0;i<newer.length;i++) {
     const id = ctbPendingJobNumericId(newer[i]);
 
-    if (
-      id === null ||
-      id <= lastId ||
-      (i > 0 && id !== lastId+1)
-    ) {
-      return false;
+    if (id === null || id <= lastId) {
+      return trace('outgoing_order_invalid');
+    }
+
+    if (i > 0 && id !== lastId+1) {
+      const gap = id-lastId-1;
+
+      if (gap > 200) {
+        return trace('split_gap_unverified');
+      }
+
+      if (!allEntries) {
+        allEntries = ctbReadTelegramRecoveryEntries();
+      }
+
+      const between = allEntries.filter(entry =>
+        entry.order > lastId && entry.order < id
+      );
+
+      if (
+        between.length !== gap ||
+        !between.every((entry,index) => {
+          if (
+            ctbPendingJobNumericId(entry) !== lastId+index+1 ||
+            !entry.key.startsWith('in:') ||
+            entry.outgoing !== false
+          ) return false;
+
+          const firstLine = normalizeBridgeText(entry.text)
+            .split('\n')
+            .map(line => line.trim())
+            .find(Boolean);
+
+          return firstLine ===
+            '지침 수집 중... 지침에 독립된 단어 실행해를 포함하세요.' ||
+            firstLine ===
+            '지침 수집 중... 추가 메시지가 없으면 5초 후 실행합니다.';
+        })
+      ) {
+        return trace('split_gap_unverified');
+      }
     }
 
     lastId = id;
@@ -5009,7 +5062,7 @@ function ctbPersistPendingJobAnchor(
   const expected =
     telegram_getExactComposerText(expectedText);
 
-  if (!expected) return false;
+  if (!expected) return trace('source_empty');
 
   const texts = newer.map(entry => entry.text);
 
@@ -5020,7 +5073,7 @@ function ctbPersistPendingJobAnchor(
     telegram_getExactComposerText(value) === expected
   );
 
-  if (!matches) return false;
+  if (!matches) return trace('source_mismatch');
 
   const last = newer[newer.length-1];
 
@@ -5032,13 +5085,15 @@ function ctbPersistPendingJobAnchor(
         chatKey:probe.chatKey,
         key:last.key,
         order:last.order,
+        sourceStage:ctbReadRunStage(expected),
         savedAt:Date.now()
       })
     );
 
+    trace('anchor_saved');
     return true;
   } catch {
-    return false;
+    return trace('anchor_write_failed');
   }
 }
 
@@ -5201,6 +5256,7 @@ function ctbReadCancelledJobHint(token) {
       jobId:job.jobId,
       jobStage:job.runStage || '',
       sourceStage:
+        ctbTraceStage(anchor.sourceStage) ||
         ctbReadLegacyPendingStage(token),
       outgoingOrder:anchor.order,
       recoveryAnchor:{
