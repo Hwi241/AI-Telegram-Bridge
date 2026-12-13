@@ -2590,6 +2590,9 @@ async function ctbHandleReturnWatchAlarm(
       );
     }
   }
+  if (!onlyToken) {
+    await ctbMaybeRefreshTelegram();
+  }
 }
 
 async function ctbChangeReturnRoute(token, allowedStatuses, patch) {
@@ -3801,8 +3804,13 @@ async function ctbHandleInitialAutoRun(message, sender, jobSlot = null) {
 // AI → Telegram
 let ctbBridgeTransferDepth = 0;
 let ctbRefreshInProgress = false;
+let ctbTelegramRefreshTask = null;
 
 async function ctbWithTransferGuard(operation) {
+  if (ctbTelegramRefreshTask) {
+    await ctbTelegramRefreshTask.catch(() => {});
+  }
+
   if (ctbRefreshInProgress) {
     return {
       ok: false,
@@ -3821,6 +3829,126 @@ async function ctbWithTransferGuard(operation) {
 
 const CTB_GPT_REFRESH_KEY_BG =
   'bridge_gpt_auto_refresh_v1';
+
+async function ctbMaybeRefreshTelegram() {
+  if (
+    ctbTelegramRefreshTask ||
+    ctbRefreshInProgress ||
+    ctbBridgeTransferDepth > 0 ||
+    ctbReturnDeliveryBusy ||
+    ctbChatgptCodeCaptureBusy
+  ) return;
+
+  ctbRefreshInProgress = true;
+  const task = (async () => {
+    const data = await chrome.storage.local.get(
+      CTB_GPT_REFRESH_KEY_BG
+    );
+    const config = data[CTB_GPT_REFRESH_KEY_BG];
+    if (config?.enabled !== true || !config.epoch) return;
+
+    const routes = await ctbReadReturnRoutes();
+    const waiting = routes.filter(
+      route => route.status === 'awaiting_result'
+    );
+    const tabIds = [...new Set(
+      waiting.map(route => route.telegramTabId)
+    )];
+
+    for (const tabId of tabIds) {
+      if (!Number.isInteger(tabId)) continue;
+
+      const latest = await ctbReadReturnRoutes();
+      const related = latest.filter(
+        route => route.telegramTabId === tabId
+      );
+
+      if (related.some(route =>
+        [
+          'sending', 'awaiting_job', 'collecting_result',
+          'delivering', 'chain_dispatching', 'ambiguous',
+          'delivery_failed'
+        ].includes(route.status)
+      )) continue;
+
+      const pending = related.filter(
+        route => route.status === 'awaiting_result'
+      );
+      if (
+        !pending.length ||
+        !pending.every(ctbCanRestoreTelegramRoute)
+      ) continue;
+
+      const chatKey = pending[0].telegramChatKey;
+      if (
+        !chatKey ||
+        !pending.every(route =>
+          route.telegramChatKey === chatKey
+        )
+      ) continue;
+
+      try {
+        const tab = await chrome.tabs.get(tabId);
+        if (
+          tab.discarded ||
+          tab.status !== 'complete' ||
+          !isTelegramDestinationUrl(tab.url) ||
+          ctbReturnDeliveryBusy ||
+          ctbBridgeTransferDepth > 0
+        ) continue;
+
+        const result = await chrome.tabs.sendMessage(
+          tabId,
+          {
+            action:'ctbCommitTelegramRefresh',
+            config,
+            chatKey,
+            routes:pending.map(route => ({
+              token:route.token,
+              jobId:route.jobId,
+              status:route.status,
+              jobRecoveryAnchor:route.jobRecoveryAnchor
+            }))
+          },
+          {frameId:0}
+        );
+        if (result?.ok !== true) continue;
+
+        const deadline = Date.now() + 20000;
+        while (Date.now() < deadline) {
+          await new Promise(resolve =>
+            setTimeout(resolve, 500)
+          );
+
+          try {
+            const check = await chrome.tabs.get(tabId);
+            if (!isTelegramDestinationUrl(check.url)) break;
+            if (check.status !== 'complete') continue;
+
+            const ready = await chrome.tabs.sendMessage(
+              tabId,
+              {action:'ctbTelegramRefreshProbe'},
+              {frameId:0}
+            );
+            if (
+              ready?.ok === true &&
+              ready.chatKey === chatKey &&
+              ready.documentId !== result.documentId
+            ) break;
+          } catch {}
+        }
+      } catch {}
+    }
+  })();
+
+  ctbTelegramRefreshTask = task;
+  try {
+    await task;
+  } finally {
+    ctbTelegramRefreshTask = null;
+    ctbRefreshInProgress = false;
+  }
+}
 
 function ctbGetRefreshRoutePermission(routes, tabId, url) {
   const related = routes.filter(route =>
