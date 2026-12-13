@@ -3830,6 +3830,19 @@ async function ctbWithTransferGuard(operation) {
 const CTB_GPT_REFRESH_KEY_BG =
   'bridge_gpt_auto_refresh_v1';
 
+let ctbTelegramRefreshLastBlock = '';
+
+function ctbTraceTelegramRefreshBlock(reason, tabId = 0) {
+  const key = String(tabId) + ':' + reason;
+  if (ctbTelegramRefreshLastBlock === key) return;
+
+  ctbTelegramRefreshLastBlock = key;
+  ctbTraceBackground('telegram_refresh_blocked', {
+    reason,
+    telegramTabId:tabId
+  });
+}
+
 async function ctbMaybeRefreshTelegram() {
   if (
     ctbTelegramRefreshTask ||
@@ -3837,7 +3850,10 @@ async function ctbMaybeRefreshTelegram() {
     ctbBridgeTransferDepth > 0 ||
     ctbReturnDeliveryBusy ||
     ctbChatgptCodeCaptureBusy
-  ) return;
+  ) {
+    ctbTraceTelegramRefreshBlock('bridge_busy');
+    return;
+  }
 
   ctbRefreshInProgress = true;
   const task = (async () => {
@@ -3869,7 +3885,10 @@ async function ctbMaybeRefreshTelegram() {
           'delivering', 'chain_dispatching', 'ambiguous',
           'delivery_failed'
         ].includes(route.status)
-      )) continue;
+      )) {
+        ctbTraceTelegramRefreshBlock('route_busy', tabId);
+        continue;
+      }
 
       const pending = related.filter(
         route => route.status === 'awaiting_result'
@@ -3877,7 +3896,12 @@ async function ctbMaybeRefreshTelegram() {
       if (
         !pending.length ||
         !pending.every(ctbCanRestoreTelegramRoute)
-      ) continue;
+      ) {
+        ctbTraceTelegramRefreshBlock(
+          'route_not_recoverable', tabId
+        );
+        continue;
+      }
 
       const chatKey = pending[0].telegramChatKey;
       if (
@@ -3885,7 +3909,10 @@ async function ctbMaybeRefreshTelegram() {
         !pending.every(route =>
           route.telegramChatKey === chatKey
         )
-      ) continue;
+      ) {
+        ctbTraceTelegramRefreshBlock('chat_mismatch', tabId);
+        continue;
+      }
 
       try {
         const tab = await chrome.tabs.get(tabId);
@@ -3895,7 +3922,12 @@ async function ctbMaybeRefreshTelegram() {
           !isTelegramDestinationUrl(tab.url) ||
           ctbReturnDeliveryBusy ||
           ctbBridgeTransferDepth > 0
-        ) continue;
+        ) {
+          ctbTraceTelegramRefreshBlock(
+            'tab_unavailable_or_busy', tabId
+          );
+          continue;
+        }
 
         const result = await chrome.tabs.sendMessage(
           tabId,
@@ -3912,7 +3944,16 @@ async function ctbMaybeRefreshTelegram() {
           },
           {frameId:0}
         );
-        if (result?.ok !== true) continue;
+        if (result?.ok !== true) {
+          if (result?.reason !== 'not_due') {
+            ctbTraceTelegramRefreshBlock(
+              result?.reason || 'content_rejected', tabId
+            );
+          }
+          continue;
+        }
+
+        ctbTelegramRefreshLastBlock = '';
 
         const deadline = Date.now() + 20000;
         while (Date.now() < deadline) {
@@ -3937,7 +3978,11 @@ async function ctbMaybeRefreshTelegram() {
             ) break;
           } catch {}
         }
-      } catch {}
+      } catch {
+        ctbTraceTelegramRefreshBlock(
+          'reload_or_message_error', tabId
+        );
+      }
     }
   })();
 

@@ -6,7 +6,7 @@ window.__AI_TELEGRAM_BRIDGE_CONTENT_LOADED__ = true;
 
 // content.js v5.0
 // Claude, ChatGPT, Gemini, Telegram 범용 지원
-const CTB_RUNTIME_BUILD = '083-1-test';
+const CTB_RUNTIME_BUILD = '084-1-test';
 const ctbTelegramRefreshDocumentId =
   Math.random().toString(36).slice(2) +
   Date.now().toString(36);
@@ -6537,8 +6537,9 @@ ok:false,
     };
   }
 
+  const entries = ctbReadTelegramRecoveryEntries();
   const range = ctbReadTelegramRecoveryRange(
-    ctbReadTelegramRecoveryEntries(),
+    entries,
     route
   );
 
@@ -6550,6 +6551,59 @@ ok:false,
   }
 
   if (!range.ready) {
+    if (
+      !previous &&
+      !range.sequence &&
+      !ctbReportDispatchState.ownerJobId &&
+      !ctbReportDispatchState.blockedJobId &&
+      !Array.from(ctbReportProbes.values()).some(
+        probe => probe.active && probe.jobId === route.jobId
+      ) &&
+      telegram_findMessageRoot()?.isConnected
+    ) {
+      telegram_ensureAnswerBatchObserver();
+
+      if (
+        !ctbReportProbes.has(route.token) &&
+        !ctbReportDispatchState.ownerJobId &&
+        !ctbReportDispatchState.blockedJobId &&
+        telegram_getCurrentChatKey() ===
+          route.jobRecoveryAnchor.chatKey &&
+        telegramAnswerBatchCache.chatKey ===
+          route.jobRecoveryAnchor.chatKey &&
+        telegramAnswerBatchCache.root?.isConnected &&
+        !Array.from(ctbReportProbes.values()).some(
+          probe => probe.active && probe.jobId === route.jobId
+        )
+      ) {
+        const probe = ctbCreateReportProbe(route.token);
+
+        probe.boundedOnly = true;
+        probe.active = true;
+        probe.chatKey = route.jobRecoveryAnchor.chatKey;
+        probe.jobId = route.jobId;
+        probe.jobConfirmed = true;
+        probe.status = 'waiting_report';
+
+        for (const entry of [
+          ...entries,
+          ...telegramAnswerBatchCache.messages
+        ]) {
+          if (entry.key && entry.text) {
+            probe.seen.set(entry.key, entry.text);
+          }
+        }
+
+        ctbReportProbes.set(route.token, probe);
+        ctbReportDispatchState.knownJobIds.add(route.jobId);
+
+        ctbTrace('telegram_watch_restored', {
+          jobId:ctbTraceJob(route.jobId),
+          status:probe.status
+        });
+      }
+    }
+
     ctbReportProbeShow(
       '⏳ ' + route.jobId + ' 복원 · 완료보고 대기',
       ''
@@ -15441,8 +15495,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
 
   if (msg.action === 'ctbCommitTelegramRefresh') {
-    const reject = () => {
-      sendResponse({ok:false});
+    const reject = reason => {
+      sendResponse({ok:false,reason});
       return true;
     };
 
@@ -15456,7 +15510,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       !telegram_findMessageRoot() ||
       !Array.isArray(msg.routes) ||
       !msg.routes.length
-    ) return reject();
+    ) return reject('context_or_busy');
 
     const key = 'ctb_telegram_refresh_checkpoint_v1';
     let checkpoint;
@@ -15479,10 +15533,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         );
       }
     } catch {
-      return reject();
+      return reject('checkpoint_read_failed');
     }
 
-    if (Date.now() < checkpoint.nextAt) return reject();
+    if (Date.now() < checkpoint.nextAt) return reject('not_due');
 
     const inputs = Array.from(
       document.querySelectorAll(
@@ -15499,7 +15553,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         '.popup-new-media,.popup-send-photo'
       ) ||
       telegram_getVisibleFilePopup()
-    ) return reject();
+    ) return reject('composer_or_attachment');
 
     const allowed = new Map(
       msg.routes.map(route => [
@@ -15520,20 +15574,20 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         probe.readySeen ||
         probe.candidates.length ||
         probe.pendingSend
-      ) return reject();
+      ) return reject('active_probe_unsafe');
     }
 
     if (
       ctbReportDispatchState.ownerJobId ||
       ctbReportDispatchState.blockedJobId
-    ) return reject();
+    ) return reject('report_dispatch_busy');
 
     const entries = ctbReadTelegramRecoveryEntries();
     for (const route of msg.routes) {
       if (
         route.status !== 'awaiting_result' ||
         route.jobRecoveryAnchor?.chatKey !== msg.chatKey
-      ) return reject();
+      ) return reject('route_anchor_invalid');
 
       const range = ctbReadTelegramRecoveryRange(
         entries,route
@@ -15542,7 +15596,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         !range.ok ||
         range.ready ||
         range.sequence
-      ) return reject();
+      ) return reject('report_present_or_incomplete');
     }
 
     try {
@@ -15555,7 +15609,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         )
       );
     } catch {
-      return reject();
+      return reject('checkpoint_write_failed');
     }
 
     ctbTrace('telegram_refresh',{
