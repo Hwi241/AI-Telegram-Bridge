@@ -4847,6 +4847,15 @@ if (chrome.tabs && chrome.tabs.onUpdated) {
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   const aiTabId = sender.tab?.id;
 
+  if (msg.action === 'ctbGetPanelTabId') {
+    const id = sender.tab?.id;
+    sendResponse({
+      ok:Number.isInteger(id) && id > 0,
+      senderTabId:id || 0
+    });
+    return false;
+  }
+
   if (msg.action === 'getAiTabs') {
     var sId = sender.tab ? sender.tab.id : null;
     chrome.tabs.query({ url: ['https://chatgpt.com/*','https://chat.openai.com/*','https://claude.ai/*','https://gemini.google.com/*'] }, (tabs) => {

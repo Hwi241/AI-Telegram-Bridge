@@ -319,7 +319,7 @@ async function initCtbInitialAutoRun() {
     }
 
     status.textContent =
-      'ON · 모든 GPT 탭 · 자동전송 및 자동회신 자동 체크';
+      'ON · 자동전송·자동회신 체크된 GPT 탭';
   }
 
   try {
