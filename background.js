@@ -2872,19 +2872,62 @@ async function ctbHandleReturnReady(message, sender) {
       throw new Error('원본 ChatGPT 대화 탭이 변경됨');
     }
 
-    // 자동전송은 sendToTab()의 재주입/재시도 경로를 사용하지 않는다.
-    // 응답 유실 시 중복 전송을 막기 위해 정확히 한 번만 호출한다.
-    const result = await chrome.tabs.sendMessage(
+    const deliveryMessage = {
+      action:'ctbAutoReturnDeliver',
+      conversationUrl:route.sourceConversationUrl,
+      text:message.text,
+      chainEnabled:route.chainEnabled === true,
+      chainRouteId:route.routeId,
+      chainToken:route.token
+    };
+
+    let result = await chrome.tabs.sendMessage(
       target.id,
-      {
-        action: 'ctbAutoReturnDeliver',
-        conversationUrl: route.sourceConversationUrl,
-        text: message.text,
-        chainEnabled: route.chainEnabled === true,
-        chainRouteId: route.routeId,
-        chainToken: route.token
-      }
+      deliveryMessage
     );
+
+    if (
+      result?.ok === false &&
+      result?.sent === false &&
+      result?.sendAttempted === false &&
+      result?.pasted === false &&
+      result?.phase === 'gpt_input_failed' &&
+      result?.readinessState === 'missing' &&
+      typeof result?.retryAnchor?.key === 'string' &&
+      result.retryAnchor.key.length > 0 &&
+      result.retryAnchor.key.length <= 256 &&
+      Number.isSafeInteger(result.retryAnchor.count)
+    ) {
+      const current = await chrome.tabs.get(
+        target.id
+      ).catch(() => null);
+
+      if (
+        current &&
+        !current.active &&
+        ctbReturnConversationUrl(current.url) ===
+          route.sourceConversationUrl
+      ) {
+        const activated = await chrome.tabs.update(
+          target.id,
+          {active:true}
+        ).catch(() => null);
+
+        if (
+          activated?.id === target.id &&
+          ctbReturnConversationUrl(activated.url) ===
+            route.sourceConversationUrl
+        ) {
+          result = await chrome.tabs.sendMessage(
+            target.id,
+            {
+              ...deliveryMessage,
+              retryAnchor:result.retryAnchor
+            }
+          );
+        }
+      }
+    }
 
     const sent = result?.ok === true && result?.sent === true;
 
@@ -3157,6 +3200,61 @@ route.updatedAt !== message.updatedAt ||
   );
 
   return {ok:!!updated};
+}
+
+async function ctbReconcileTelegramCancelled(message,sender) {
+  if (
+    !sender?.tab ||
+    !isTelegramDestinationUrl(sender.tab.url) ||
+    typeof message.chatKey !== 'string' ||
+    !message.chatKey ||
+    !Array.isArray(message.cancelled)
+  ) return {ok:false};
+
+  const routes = await ctbReadReturnRoutes();
+
+  for (const entry of message.cancelled) {
+    if (!/^J\d{4,}-\d{6}-\d{2}$/.test(
+      entry?.jobId || ''
+    )) continue;
+
+    const anchor = ctbValidateTelegramRecoveryAnchor({
+      chatKey:message.chatKey,
+      key:entry.key,
+      order:entry.order
+    });
+
+    if (!anchor) continue;
+
+    const matches = routes.filter(route =>
+      route.telegramTabId === sender.tab.id &&
+      route.telegramChatKey === message.chatKey &&
+      route.jobId === entry.jobId &&
+      route.status === 'awaiting_result' &&
+      route.jobRecoveryAnchor?.chatKey ===
+        message.chatKey &&
+      Number.isSafeInteger(
+        route.jobRecoveryAnchor?.order
+      ) &&
+      entry.order > route.jobRecoveryAnchor.order
+    );
+
+    if (matches.length !== 1) continue;
+
+    await ctbChangeReturnRoute(
+      matches[0].token,
+      ['awaiting_result'],
+      {
+        status:'cancelled',
+        phase:'cancelled_by_telegram',
+        error:'',
+        diagnostic:'',
+        completedAt:Date.now()
+      }
+    );
+  }
+
+  return {ok:true};
 }
 
 async function ctbHandleReturnCancel(message, sender) {
@@ -4955,6 +5053,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       msg.action === 'ctbRecoverPanelAutomation'
         ? ctbRecoverPanelAutomation(msg,sender)
         : ctbAcknowledgePanelError(msg,sender)
+    ).then(sendResponse).catch(() =>
+      sendResponse({ok:false})
+    );
+
+    return true;
+  }
+
+  if (msg.action === 'telegramRouteReconcile') {
+    ctbQueueReturnMutation(() =>
+      ctbReconcileTelegramCancelled(msg,sender)
     ).then(sendResponse).catch(() =>
       sendResponse({ok:false})
     );

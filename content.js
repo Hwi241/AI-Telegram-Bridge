@@ -6,7 +6,7 @@ window.__AI_TELEGRAM_BRIDGE_CONTENT_LOADED__ = true;
 
 // content.js v5.0
 // Claude, ChatGPT, Gemini, Telegram 범용 지원
-const CTB_RUNTIME_BUILD = '081-1-test';
+const CTB_RUNTIME_BUILD = '081-6-test';
 
 console.log(
   '[CTB] content runtime ' +
@@ -1689,8 +1689,10 @@ function ctbReadAutoReturnInputState(url) {
   return {state:'ready',input};
 }
 
-async function ctbWaitForAutoReturnInput(url) {
-  const baseline = ctbGetGptUserTurnSnapshot();
+async function ctbWaitForAutoReturnInput(
+  url,
+  baseline = ctbGetGptUserTurnSnapshot()
+) {
 
   for (let attempt = 0; attempt <= 10; attempt++) {
     if (attempt > 0) {
@@ -2778,27 +2780,29 @@ const CHATGPT_SEND_SELECTORS = [
 ];
 
 function chatgpt_getInputEl() {
- const candidates = [
- document.querySelector('#prompt-textarea'),
- document.querySelector(
- 'div[contenteditable="true"]' +
- '[data-lexical-editor]'
- ),
- document.querySelector(
- 'form div[contenteditable="true"]'
- )
- ];
+  const selectors = [
+    '#prompt-textarea',
+    'div[contenteditable="true"][data-lexical-editor]',
+    'form div[contenteditable="true"]'
+  ];
 
- return (
- candidates.find(function(input) {
- return (
- input &&
- input.isConnected &&
- chatgpt_isVisible(input)
- );
- }) ||
- null
- );
+  for (const selector of selectors) {
+    const inputs = Array.from(
+      document.querySelectorAll(selector)
+    ).filter(input =>
+      input.isConnected &&
+      input.isContentEditable &&
+      !input.closest(
+        '[hidden],[aria-hidden="true"],[inert]'
+      ) &&
+      chatgpt_isVisible(input)
+    );
+
+    if (inputs.length === 1) return inputs[0];
+    if (inputs.length > 1) return null;
+  }
+
+  return null;
 }
 
 function chatgpt_getComposerForm(input) {
@@ -2877,7 +2881,8 @@ function chatgpt_isSendButtonReady(button) {
 
 function chatgpt_findSendButton(
  input,
- composerRoot
+ composerRoot,
+ readyOnly = false
 ) {
  const form =
  input?.closest?.('form') ||
@@ -2932,6 +2937,11 @@ function chatgpt_findSendButton(
  ) {
  continue;
  }
+
+ if (
+ readyOnly &&
+ !chatgpt_isSendButtonReady(button)
+ ) continue;
 
  return button;
  }
@@ -3604,7 +3614,8 @@ function chatgpt_waitForReadyAndSend(
  const button =
  chatgpt_findSendButton(
  input,
- chatgpt_getComposerForm(input)
+ chatgpt_getComposerForm(input),
+ true
  );
 
  const sendButtonReady =
@@ -3680,7 +3691,10 @@ function chatgpt_waitForReadyAndSend(
 
  if (
  stableSince === 0 ||
- stableMutationVersion !== mutationVersion ||
+ (
+ stableMutationVersion !== mutationVersion &&
+ exactPayloadMode !== 'attachment'
+ ) ||
  exactPayloadChanged
  ) {
  stableSince = Date.now();
@@ -3731,7 +3745,8 @@ function chatgpt_waitForReadyAndSend(
  const latestButton =
  chatgpt_findSendButton(
  latestInput,
- latestComposerRoot
+ latestComposerRoot,
+ true
  );
 
  const latestAttachmentState =
@@ -3882,7 +3897,8 @@ function chatgpt_waitForReadyAndSend(
  chatgpt_isSendButtonReady(
  chatgpt_findSendButton(
  timeoutInput,
- composerRoot
+ composerRoot,
+ true
  )
  );
 
@@ -5514,7 +5530,27 @@ function ctbTraceStopReason(message) {
   )?.[1] || 'other';
 }
 
+function ctbReadCancelledJobId(text) {
+  const lines = normalizeBridgeText(text)
+    .split('\n')
+    .map(line => line.trim())
+    .filter(Boolean);
+
+  if (
+    lines[0] !== 'RUNNING RUN을 취소했습니다.' ||
+    lines[2] !== 'Status: CANCELLED'
+  ) return '';
+
+  return lines[1]?.match(
+    /^Job:\s*(J\d{4,}-\d{6}-\d{2})$/
+  )?.[1] || '';
+}
+
 function ctbObserveRegisteredReportProbes(descriptor) {
+  if (ctbReadCancelledJobId(descriptor?.text)) {
+    return;
+  }
+
   const active = Array.from(
     new Set(ctbReportProbes.values())
   ).filter(function(probe) {
@@ -6201,6 +6237,14 @@ function ctbSyncCancelledAutoReturnRoute(
     ctbReportDispatchState.knownJobIds.add(probe.jobId);
   }
 
+  if (ctbReportDispatchState.ownerJobId === probe.jobId) {
+    ctbReportDispatchState.ownerJobId = '';
+  }
+
+  if (ctbReportDispatchState.blockedJobId === probe.jobId) {
+    ctbReportDispatchState.blockedJobId = '';
+  }
+
   ctbReportProbeStop(
     'cancelled',
     route.phase === 'latest_run_replaced'
@@ -6223,6 +6267,7 @@ function ctbSyncCancelledAutoReturnRoute(
   probe.foreignJobSeen = false;
   probe.foreignReport = null;
   probe.foreignDuringOwnReport = false;
+  ctbRenderReportJobList();
 }
 
 function ctbReportProbeArm(
@@ -7195,46 +7240,39 @@ function telegram_getRouteContext() {
 let telegramRouteReconcileTimer = null;
 
 function telegram_reconcileRouteMessages() {
- if (SITE !== 'telegram') return;
+  if (SITE !== 'telegram') return;
 
- const chatKey =
- telegram_getCurrentChatKey();
- const root =
- telegram_findMessageRoot();
+  const chatKey = telegram_getCurrentChatKey();
+  const root = telegram_findMessageRoot();
 
- if (!chatKey || !root) return;
+  if (!chatKey || !root) return;
 
- const messages = [];
- const bubbles =
- Array.from(root.querySelectorAll('.bubble'));
+  const cancelled = [];
 
- bubbles.forEach(function(bubble, domIndex) {
- if (telegram_cacheIsOutgoingBubble(bubble)) return;
+  for (const bubble of root.querySelectorAll('.bubble')) {
+    if (telegram_cacheIsOutgoingBubble(bubble)) continue;
 
- const descriptor =
- telegram_cacheBubbleDescriptor(bubble, 'in');
+    const entry = telegram_cacheBubbleDescriptor(bubble,'in');
+    const jobId = ctbReadCancelledJobId(entry.text);
 
- if (!descriptor.key || !descriptor.text) return;
+    if (!jobId) continue;
 
- messages.push({
- key: descriptor.key,
- order:
- typeof descriptor.order === 'number'
- ? descriptor.order
- : domIndex,
- text: descriptor.text
- });
- });
+    cancelled.push({
+      jobId,
+      key:entry.key,
+      order:entry.order
+    });
+  }
 
- if (!messages.length) return;
+  if (!cancelled.length) return;
 
- chrome.runtime.sendMessage({
- action: 'telegramRouteReconcile',
- chatKey: chatKey,
- messages: messages
- }, function() {
- void chrome.runtime.lastError;
- });
+  chrome.runtime.sendMessage({
+    action:'telegramRouteReconcile',
+    chatKey,
+    cancelled
+  },function() {
+    void chrome.runtime.lastError;
+  });
 }
 
 function telegram_queueRouteReconciliation() {
@@ -15426,8 +15464,28 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         };
       }
 
+      const baseline = ctbGetGptUserTurnSnapshot();
+
+      if (msg.retryAnchor && (
+        !baseline?.last?.key ||
+        !ctbGptSameUserTurn(
+          baseline.last,
+          {key:msg.retryAnchor.key}
+        ) ||
+        baseline.entries.length !== msg.retryAnchor.count
+      )) {
+        return {
+          ok:false,
+          sent:false,
+          sendAttempted:false,
+          phase:'gpt_target_failed',
+          error:'GPT 사용자 메시지 변경'
+        };
+      }
+
       const readiness = await ctbWaitForAutoReturnInput(
-        msg.conversationUrl
+        msg.conversationUrl,
+        baseline
       );
 
       if (readiness.state !== 'ready') {
@@ -15444,6 +15502,16 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           ok:false,
           sent:false,
           sendAttempted:false,
+          readinessState:readiness.state,
+          pasted:false,
+          retryAnchor:
+            readiness.state === 'missing' &&
+            baseline?.last?.key
+              ? {
+                  key:baseline.last.key,
+                  count:baseline.entries.length
+                }
+              : null,
           phase:readiness.state === 'target'
             ? 'gpt_target_failed'
             : 'gpt_input_failed',
