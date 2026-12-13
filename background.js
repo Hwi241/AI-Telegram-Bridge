@@ -1805,7 +1805,7 @@ function ctbTraceRoute(route) {
     createdAt:route.createdAt,
     stage:/^[0-9]+(?:-[0-9]+){1,2}$/.test(route.runStage || '')
       ? route.runStage : '',
-    jobId:/^J[0-9]{4,}-[0-9]{6}-[0-9]{2}$/.test(route.jobId || '')
+    jobId:/^J[0-9]{4,}-[0-9]{6}-[0-9]{2,}$/.test(route.jobId || '')
       ? route.jobId : '',
     status:route.status,
     phase:route.phase,
@@ -2064,7 +2064,7 @@ function ctbReconcileCancelledJobs(existing,newRoute) {
 
     if (
       !hint ||
-      !/^J\d{4,}-\d{6}-\d{2}$/
+      !/^J\d{4,}-\d{6}-\d{2,}$/
         .test(hint.jobId || '')
     ) continue;
 
@@ -2417,7 +2417,7 @@ function ctbCanRestoreTelegramRoute(route) {
     ) &&
     route.jobRecoveryAnchor.chatKey ===
       route.telegramChatKey &&
-    /^J\d{4,}-\d{6}-\d{2}$/.test(route.jobId || '')
+    /^J\d{4,}-\d{6}-\d{2,}$/.test(route.jobId || '')
   );
 }
 
@@ -2689,7 +2689,7 @@ async function ctbHandleReturnJob(message, sender) {
 
   if (
     !ctbValidTelegramSender(sender, route, message.token) ||
-    !/^J\d{4,}-\d{6}-\d{2}$/.test(message.jobId || '')
+    !/^J\d{4,}-\d{6}-\d{2,}$/.test(message.jobId || '')
   ) {
     return { ok: false, error: '예약 검증 실패' };
   }
@@ -3217,7 +3217,7 @@ async function ctbReconcileTelegramCancelled(message,sender) {
   const routes = await ctbReadReturnRoutes();
 
   for (const entry of message.cancelled) {
-    if (!/^J\d{4,}-\d{6}-\d{2}$/.test(
+    if (!/^J\d{4,}-\d{6}-\d{2,}$/.test(
       entry?.jobId || ''
     )) continue;
 

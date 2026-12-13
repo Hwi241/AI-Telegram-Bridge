@@ -6,7 +6,7 @@ window.__AI_TELEGRAM_BRIDGE_CONTENT_LOADED__ = true;
 
 // content.js v5.0
 // Claude, ChatGPT, Gemini, Telegram 범용 지원
-const CTB_RUNTIME_BUILD = '082-1-test';
+const CTB_RUNTIME_BUILD = '083-1-test';
 const ctbTelegramRefreshDocumentId =
   Math.random().toString(36).slice(2) +
   Date.now().toString(36);
@@ -4842,7 +4842,7 @@ function ctbReadJobStage(text) {
 
   const indexes = lines.map((line,index) =>
     line.startsWith('Job:') &&
-    /^J[0-9]{4,}-[0-9]{6}-[0-9]{2}$/.test(
+    /^J[0-9]{4,}-[0-9]{6}-[0-9]{2,}$/.test(
       line.slice(4).trimStart()
     ) ? index : -1
   ).filter(index => index >= 0);
@@ -5102,7 +5102,7 @@ function ctbPendingJobAfterAnchor(entries,anchor) {
 
     for (const line of lines) {
       const match = line.match(
-        /^Job:\s*(J\d{4,}-\d{6}-\d{2})$/
+        /^Job:\s*(J\d{4,}-\d{6}-\d{2,})$/
       );
 
       if (!match) continue;
@@ -5123,7 +5123,7 @@ function ctbPendingJobAfterAnchor(entries,anchor) {
 
     for (const line of lines) {
       const signal = line.match(
-        /^CTB_REPORT_(?:BEGIN|READY)\s+(J\d{4,}-\d{6}-\d{2})\b/
+        /^CTB_REPORT_(?:BEGIN|READY)\s+(J\d{4,}-\d{6}-\d{2,})\b/
       );
 
       if (
@@ -5433,7 +5433,7 @@ function ctbTrace(event,detail,failure=false) {
 }
 
 function ctbTraceJob(value) {
-  return /^J[0-9]{4,}-[0-9]{6}-[0-9]{2}$/.test(value || '')
+  return /^J[0-9]{4,}-[0-9]{6}-[0-9]{2,}$/.test(value || '')
     ? value : '';
 }
 
@@ -5545,7 +5545,7 @@ function ctbReadCancelledJobId(text) {
   ) return '';
 
   return lines[1]?.match(
-    /^Job:\s*(J\d{4,}-\d{6}-\d{2})$/
+    /^Job:\s*(J\d{4,}-\d{6}-\d{2,})$/
   )?.[1] || '';
 }
 
@@ -5578,7 +5578,7 @@ function ctbObserveRegisteredReportProbes(descriptor) {
     .split('\n')
     .map(line => line.trim())
     .find(line =>
-      /^Job:\s*J\d{4,}-\d{6}-\d{2}$/.test(line)
+      /^Job:\s*J\d{4,}-\d{6}-\d{2,}$/.test(line)
     );
 
   if (jobLine) {
@@ -5866,9 +5866,9 @@ function ctbSyncRegisteredCancelledRoutes(routes) {
 const CTB_REPORT_PROBE_MAX_CANDIDATES = 200;
 const CTB_REPORT_PROBE_MAX_TEXT_LENGTH = 250000;
 const CTB_REPORT_BEGIN_RE =
-  /^CTB_REPORT_BEGIN (J\d{4,}-\d{6}-\d{2}) (R[1-9]\d*)$/;
+  /^CTB_REPORT_BEGIN (J\d{4,}-\d{6}-\d{2,}) (R[1-9]\d*)$/;
 const CTB_REPORT_READY_RE =
-  /^CTB_REPORT_READY (J\d{4,}-\d{6}-\d{2}) (R[1-9]\d*)$/;
+  /^CTB_REPORT_READY (J\d{4,}-\d{6}-\d{2,}) (R[1-9]\d*)$/;
 
 function ctbReportProbeParseMessage(text) {
   const source = normalizeBridgeText(text);
@@ -6367,7 +6367,7 @@ function ctbReadTelegramRecoveryRange(entries,route) {
 
   if (
     !anchor ||
-    !/^J\d{4,}-\d{6}-\d{2}$/.test(route.jobId || '') ||
+    !/^J\d{4,}-\d{6}-\d{2,}$/.test(route.jobId || '') ||
     ctbTelegramRecoveryMessageId(anchor) === null
   ) return fail('recovery_anchor_invalid');
 
@@ -6450,7 +6450,7 @@ function ctbReadTelegramRecoveryRange(entries,route) {
       normalizeBridgeText(entry.text)
         .split('\n')
         .some(line =>
-          /^Job:\s*J\d{4,}-\d{6}-\d{2}$/
+          /^Job:\s*J\d{4,}-\d{6}-\d{2,}$/
             .test(line.trim())
         )
     ) return fail('recovery_report_boundary_invalid');
@@ -6668,7 +6668,7 @@ function ctbReportProbeObserve(
     });
 
   const jobLine = lines.find(function(line) {
-    return /^Job:\s*J\d{4,}-\d{6}-\d{2}$/.test(line);
+    return /^Job:\s*J\d{4,}-\d{6}-\d{2,}$/.test(line);
   });
 
   if (jobLine) {

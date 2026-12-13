@@ -598,7 +598,7 @@ function ctbInitErrorReport() {
         errorCategory:ctbReportErrorCategory(route.error),
         hasDiagnostic:!!route.diagnostic,
         hasJob:!!route.jobId,
-        jobId:/^J[0-9]{4,}-[0-9]{6}-[0-9]{2}$/.test(route.jobId || '')
+        jobId:/^J[0-9]{4,}-[0-9]{6}-[0-9]{2,}$/.test(route.jobId || '')
           ? route.jobId : '',
         uncertain:!!route.uncertainSendAt,
         completedAt:route.completedAt || 0,
