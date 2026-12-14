@@ -6,7 +6,7 @@ window.__AI_TELEGRAM_BRIDGE_CONTENT_LOADED__ = true;
 
 // content.js v5.0
 // Claude, ChatGPT, Gemini, Telegram 범용 지원
-const CTB_RUNTIME_BUILD = '085-1-test';
+const CTB_RUNTIME_BUILD = '086-7-test';
 const ctbTelegramRefreshDocumentId =
   Math.random().toString(36).slice(2) +
   Date.now().toString(36);
@@ -4960,6 +4960,200 @@ function ctbReadLegacyPendingStage(token) {
   return '';
 }
 
+function ctbTelegramHealth() {
+  const root = telegram_findMessageRoot();
+  const bubbles = root?.isConnected
+    ? root.querySelectorAll('.bubble') : [];
+  const last = bubbles[bubbles.length - 1];
+  const lastOrder = last
+    ? telegram_cacheBubbleDescriptor(
+        last,
+        telegram_cacheIsOutgoingBubble(last) ? 'out' : 'in'
+      ).order : null;
+
+  return {
+    hidden:document.hidden,
+    visibility:document.visibilityState,
+    focused:document.hasFocus(),
+    readyState:document.readyState,
+    rootConnected:!!root?.isConnected,
+    observerConnected:!!root &&
+      telegramAnswerBatchCache.root === root &&
+      !!telegramAnswerBatchCache.observer,
+    bubbleCount:bubbles.length,
+    lastOrder:Number.isSafeInteger(lastOrder) ? lastOrder : null,
+    composerCount:document.querySelectorAll(
+      'div.input-message-input[contenteditable="true"]'
+    ).length,
+    documentId:ctbTelegramRefreshDocumentId
+  };
+}
+
+const CTB_PENDING_SEND_KEY = 'ctb_pending_send_checkpoint_v1';
+const CTB_PENDING_SEND_MAX_AGE = 300000;
+
+async function ctbPendingDigest(text) {
+  const bytes = new TextEncoder().encode(text);
+  const digest = await crypto.subtle.digest('SHA-256',bytes);
+  return Array.from(new Uint8Array(digest))
+    .map(n => n.toString(16).padStart(2,'0')).join('');
+}
+
+function ctbReadPendingSendCheckpoint(token) {
+  try {
+    const p = JSON.parse(
+      sessionStorage.getItem(CTB_PENDING_SEND_KEY) || 'null'
+    );
+    if (
+      !p || p.version !== 1 || p.token !== token ||
+      p.chatKey !== telegram_getCurrentChatKey() ||
+      !/^[a-f0-9]{64}$/.test(p.digest || '') ||
+      !ctbTraceStage(p.stage) ||
+      ctbPendingJobNumericId(p.baseline) === null ||
+      !p.baseline.key.startsWith('out:') ||
+      !Number.isSafeInteger(p.length) ||
+      p.length <= 0 || p.length > 250000 ||
+      !Number.isFinite(p.savedAt) ||
+      Date.now() < p.savedAt ||
+      Date.now()-p.savedAt >= CTB_PENDING_SEND_MAX_AGE
+    ) return null;
+    return p;
+  } catch {
+    return null;
+  }
+}
+
+function ctbClearPendingSendCheckpoint(token) {
+  try {
+    const p = JSON.parse(
+      sessionStorage.getItem(CTB_PENDING_SEND_KEY) || 'null'
+    );
+    if (p?.token === token) {
+      sessionStorage.removeItem(CTB_PENDING_SEND_KEY);
+    }
+  } catch {}
+}
+
+async function ctbSavePendingSendCheckpoint(probe,text,baseline) {
+  try {
+    const source = telegram_getExactComposerText(text);
+    const stage = ctbReadRunStage(source);
+    const boundary = {
+      key:baseline?.lastKey,
+      order:baseline?.lastOrder
+    };
+
+    ctbClearPendingSendCheckpoint(probe.routeToken);
+
+    if (
+      !probe.active || !stage ||
+      stage !== probe.runStage ||
+      !source || source.length > 250000 ||
+      ctbPendingJobNumericId(boundary) === null
+    ) return false;
+
+    const digest = await ctbPendingDigest(source);
+
+    if (
+      !probe.active ||
+      probe.chatKey !== telegram_getCurrentChatKey()
+    ) return false;
+
+    sessionStorage.setItem(
+      CTB_PENDING_SEND_KEY,JSON.stringify({
+        version:1,
+        token:probe.routeToken,
+        chatKey:probe.chatKey,
+        stage,
+        baseline:boundary,
+        digest,
+        length:source.length,
+        savedAt:Date.now(),
+        reloadedAt:0
+      })
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function ctbPendingRefreshEligible(route,p,now=Date.now()) {
+  return !!(
+    route?.status === 'awaiting_job' &&
+    route.uncertainSendAt > 0 &&
+    now-route.uncertainSendAt >= 30000 &&
+    p && p.token === route.token &&
+    p.stage === route.runStage &&
+    !p.reloadedAt
+  );
+}
+
+async function ctbRestorePendingSendAnchor(token) {
+  const p = ctbReadPendingSendCheckpoint(token);
+
+  if (
+    !p ||
+    Array.from(ctbReportProbes.values())
+      .some(probe => probe.active)
+  ) return false;
+
+  const entries = telegram_getOutgoingBubbleEntries();
+  const indexes = entries.map((e,i) =>
+    e.key === p.baseline.key &&
+    e.order === p.baseline.order ? i : -1
+  ).filter(i => i >= 0);
+
+  if (indexes.length !== 1) return false;
+
+  const newer = entries.slice(indexes[0]+1);
+  if (!newer.length || newer.length > 200) return false;
+
+  const parts = newer.map(e => e.text);
+  if (parts.reduce((n,t) => n+t.length,0) > 250000) {
+    return false;
+  }
+
+  for (const separator of ['', '\n']) {
+    const candidate = telegram_getExactComposerText(
+      parts.join(separator)
+    );
+
+    if (
+      candidate.length !== p.length ||
+      await ctbPendingDigest(candidate) !== p.digest
+    ) continue;
+
+    const latest = ctbReadPendingSendCheckpoint(token);
+    if (
+      !latest || latest.digest !== p.digest ||
+      latest.savedAt !== p.savedAt ||
+      Array.from(ctbReportProbes.values())
+        .some(probe => probe.active)
+    ) return false;
+
+    const saved = ctbPersistPendingJobAnchor({
+      routeToken:token,
+      active:true,
+      jobConfirmed:false,
+      chatKey:p.chatKey,
+      runStage:p.stage
+    },candidate,{
+      lastKey:p.baseline.key
+    });
+
+    if (saved) {
+      ctbTrace('pending_send_anchor_restored',{
+        stage:p.stage,
+        afterReload:!!p.reloadedAt
+      });
+    }
+    return saved;
+  }
+
+  return false;
+}
+
 function ctbPersistPendingJobAnchor(
   probe,expectedText,baseline
 ) {
@@ -4972,12 +5166,15 @@ function ctbPersistPendingJobAnchor(
     return false;
   }
 
-  const trace = reason => {
+  const trace = (reason,detail={}) => {
     if (probe.pendingAnchorDiagnostic !== reason) {
       probe.pendingAnchorDiagnostic = reason;
       ctbTrace('pending_job_anchor', {
         reason,
-        stage:ctbTraceStage(probe.runStage)
+        stage:ctbTraceStage(probe.runStage),
+        baselineOrder:baseline?.lastOrder ?? null,
+        ...detail,
+        health:ctbTelegramHealth()
       });
     }
     return false;
@@ -5005,7 +5202,11 @@ function ctbPersistPendingJobAnchor(
   let lastId = ctbPendingJobNumericId(previous);
 
   if (lastId === null || !newer.length) {
-    return trace('outgoing_not_ready');
+    return trace('outgoing_not_ready',{
+      previousNumeric: lastId !== null,
+      newerCount:newer.length,
+      outgoingCount:entries.length
+    });
   }
 
   let allEntries = null;
@@ -5375,6 +5576,7 @@ function ctbRestorePendingTelegramJob(token) {
     ctbPendingJobRecoveryRequests.delete(token);
 
     if (!error && result?.ok === true) {
+      ctbClearPendingSendCheckpoint(token);
       try {
         sessionStorage.removeItem(
           ctbPendingJobStorageKey(token)
@@ -6267,6 +6469,7 @@ function ctbSyncCancelledAutoReturnRoute(
     route.phase === 'telegram_send_unconfirmed'
   ) {
     probe.pendingSend = null;
+    ctbClearPendingSendCheckpoint(probe.routeToken);
 
     if (probe.active) {
       ctbReportProbeStop(
@@ -6292,6 +6495,8 @@ function ctbSyncCancelledAutoReturnRoute(
   ) {
     return;
   }
+
+  ctbClearPendingSendCheckpoint(probe.routeToken);
 
   if (probe.jobId) {
     ctbReportDispatchState.knownJobIds.add(probe.jobId);
@@ -6924,6 +7129,7 @@ probe.seen.delete(descriptor.key);
 
           probe.jobConfirmed = true;
           probe.pendingSend = null;
+          ctbClearPendingSendCheckpoint(probe.routeToken);
 
           const history =
             ctbReportDispatchState.knownJobIds;
@@ -10335,7 +10541,32 @@ async function telegram_sendWholeTextOnce(
     }
 
     try {
-      onBeforeSend?.(outgoingBaseline);
+      if (onBeforeSend) {
+        const beforeInput = telegram_readComposerText(
+          telegram_getTransferComposer(transferContext)
+        );
+
+        await onBeforeSend(outgoingBaseline);
+
+        const afterInput =
+          telegram_getTransferComposer(transferContext);
+
+        if (
+          !telegram_isTransferChatCurrent(transferContext) ||
+          !afterInput ||
+          !beforeInput ||
+          telegram_readComposerText(afterInput) !== beforeInput ||
+          !button.isConnected ||
+          button.disabled ||
+          button.getAttribute('aria-disabled') === 'true' ||
+          telegram_getVisibleFilePopup()
+        ) {
+          return {
+            ok:false,sent:false,sendAttempted:false,
+            error:'Telegram 전송 직전 상태 변경'
+          };
+        }
+      }
       button.click();
 
       const completion =
@@ -15534,9 +15765,18 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return true;
   }
   if (msg.action === 'ctbRestorePendingTelegramJob') {
-    sendResponse({
-      ok: ctbRestorePendingTelegramJob(msg.token)
-    });
+    (async () => {
+      if (ctbRestorePendingTelegramJob(msg.token)) {
+        return true;
+      }
+
+      if (await ctbRestorePendingSendAnchor(msg.token)) {
+        return ctbRestorePendingTelegramJob(msg.token);
+      }
+
+      return false;
+    })().then(ok => sendResponse({ok}))
+      .catch(() => sendResponse({ok:false}));
 
     return true;
   }
@@ -15562,11 +15802,25 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       !msg.config.epoch ||
       !location.hash ||
       msg.chatKey !== telegram_getCurrentChatKey() ||
-      telegram_sendWholeTextOnce.__busy ||
-      !telegram_findMessageRoot() ||
       !Array.isArray(msg.routes) ||
       !msg.routes.length
-    ) return reject('context_or_busy');
+    ) return reject('context_mismatch');
+
+    if (telegram_sendWholeTextOnce.__busy) {
+      return reject('send_busy');
+    }
+
+    const pendingJob = msg.routes.length === 1 &&
+      msg.routes[0].status === 'awaiting_job';
+
+    const pendingCheckpoint = pendingJob
+      ? ctbReadPendingSendCheckpoint(msg.routes[0].token)
+      : null;
+
+    if (
+      pendingJob &&
+      !ctbPendingRefreshEligible(msg.routes[0],pendingCheckpoint)
+    ) return reject('pending_refresh_not_eligible');
 
     const key = 'ctb_telegram_refresh_checkpoint_v1';
     let checkpoint;
@@ -15592,7 +15846,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       return reject('checkpoint_read_failed');
     }
 
-    if (Date.now() < checkpoint.nextAt) return reject('not_due');
+    if (!pendingJob && Date.now() < checkpoint.nextAt) {
+      return reject('not_due');
+    }
 
     const inputs = Array.from(
       document.querySelectorAll(
@@ -15622,6 +15878,19 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       const route = allowed.get(probe.routeToken);
 
       if (
+        pendingJob && route &&
+        probe.chatKey === msg.chatKey &&
+        !probe.jobId &&
+        !probe.jobConfirmed &&
+        !probe.beginSeen &&
+        !probe.readySeen &&
+        !probe.candidates.length &&
+        !probe.foreignJobSeen &&
+        probe.pendingSend &&
+        ctbReadRunStage(probe.pendingSend.text) === route.runStage
+      ) continue;
+
+      if (
         !route ||
         !probe.jobConfirmed ||
         probe.jobId !== route.jobId ||
@@ -15640,6 +15909,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
     const entries = ctbReadTelegramRecoveryEntries();
     for (const route of msg.routes) {
+      if (pendingJob) continue;
       if (
         route.status !== 'awaiting_result' ||
         route.jobRecoveryAnchor?.chatKey !== msg.chatKey
@@ -15668,9 +15938,24 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       return reject('checkpoint_write_failed');
     }
 
+    if (pendingJob) {
+      try {
+        sessionStorage.setItem(
+          CTB_PENDING_SEND_KEY,
+          JSON.stringify({
+            ...pendingCheckpoint,reloadedAt:Date.now()
+          })
+        );
+      } catch {
+        return reject('pending_checkpoint_write_failed');
+      }
+    }
+
     ctbTrace('telegram_refresh',{
       routeCount:msg.routes.length,
-      hidden:document.hidden
+      pendingJob,
+      hidden:document.hidden,
+      health:ctbTelegramHealth()
     });
 
     sendResponse({
@@ -15684,14 +15969,50 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.action === 'ctbAutoReturnWatch') {
     const probe = ctbReportProbes.get(msg.token);
 
-    const respond = result => sendResponse({
-      ...result,
-      documentHidden:document.hidden === true,
-      visibilityState:document.visibilityState || ''
-    });
+    const respond = result => {
+      const health = SITE === 'telegram'
+        ? ctbTelegramHealth() : null;
+
+      const liveProbe = ctbReportProbes.get(msg.token);
+      const completed = result.restored ||
+        liveProbe?.status === 'ready_detected';
+
+      if (result.ok && !completed) {
+        if (
+          !health?.rootConnected ||
+          !health.bubbleCount ||
+          !health.observerConnected
+        ) {
+          result = {
+            ...result,ok:false,
+            error:'telegram_dom_unavailable'
+          };
+        } else if (!liveProbe?.active) {
+          result = {
+            ...result,ok:false,
+            error:'telegram_probe_not_armed'
+          };
+        }
+      }
+
+      sendResponse({
+        ...result,
+        health,
+        documentHidden:document.hidden === true,
+        visibilityState:document.visibilityState || ''
+      });
+    };
 
     if (SITE !== 'telegram') {
       respond({ok:false,error:'telegram_probe_not_armed'});
+      return true;
+    }
+
+    if (
+      msg.chatKey &&
+      msg.chatKey !== telegram_getCurrentChatKey()
+    ) {
+      respond({ok:false,error:'telegram_chat_mismatch'});
       return true;
     }
 
@@ -15989,7 +16310,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     telegram_sendWholeTextOnce(
       msg.text,
       msg.autoSend,
-      baseline => {
+      async baseline => {
         const probe = ctbReportProbes.get(msg.ctbReturnToken);
 
         if (probeRequested && probe?.active) {
@@ -15997,6 +16318,17 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
             text:msg.text,
             baseline
           };
+
+          const saved = await ctbSavePendingSendCheckpoint(
+            probe,msg.text,baseline
+          );
+
+          ctbTrace('telegram_send_checkpoint',{
+            stage:ctbTraceStage(probe.runStage),
+            saved,
+            baselineOrder:baseline.lastOrder,
+            health:ctbTelegramHealth()
+          });
         }
       }
     ).then(function(result) {
@@ -16021,6 +16353,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
       if (probe && (!result?.ok || probe.jobConfirmed)) {
         probe.pendingSend = null;
+      }
+
+      if (probeRequested) {
+        ctbClearPendingSendCheckpoint(msg.ctbReturnToken);
       }
 
       if (!result?.ok && probeRequested) {

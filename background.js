@@ -2421,6 +2421,62 @@ function ctbCanRestoreTelegramRoute(route) {
   );
 }
 
+const CTB_UNCERTAIN_SEND_WAIT_MS = 300000;
+const ctbTelegramWatchHistory = new Map();
+
+function ctbTraceTelegramWatch(route,tab,result) {
+  const h = result?.health || {};
+  const now = Date.now();
+  const state = {
+    ok:result?.ok === true,
+    reason:result?.ok ? '' :
+      (/^[a-z0-9_]+$/.test(result?.error || '')
+        ? result.error : 'watch_error'),
+    hidden:h.hidden ?? null,
+    visibility:h.visibility || '',
+    focused:h.focused ?? null,
+    readyState:h.readyState || '',
+    rootConnected:h.rootConnected ?? null,
+    observerConnected:h.observerConnected ?? null,
+    hasBubbles:Number(h.bubbleCount || 0) > 0,
+    documentId:h.documentId || '',
+    tabActive:tab?.active ?? null,
+    tabDiscarded:tab?.discarded ?? null,
+    tabStatus:tab?.status || ''
+  };
+
+  const signature = JSON.stringify(state);
+  const previous = ctbTelegramWatchHistory.get(route.token);
+  const gapMs = previous ? now-previous.at : 0;
+
+  if (
+    !previous ||
+    previous.signature !== signature ||
+    gapMs > 75000
+  ) {
+    ctbTraceBackground('telegram_watch_health',{
+      stage:ctbTraceRoute(route).stage,
+      jobId:ctbTraceRoute(route).jobId,
+      telegramTabId:route.telegramTabId,
+      gapMs,
+      bubbleCount:h.bubbleCount ?? null,
+      composerCount:h.composerCount ?? null,
+      lastOrder:h.lastOrder ?? null,
+      ...state
+    });
+  }
+
+  ctbTelegramWatchHistory.set(route.token,{
+    at:now,signature
+  });
+
+  if (ctbTelegramWatchHistory.size > 100) {
+    ctbTelegramWatchHistory.delete(
+      ctbTelegramWatchHistory.keys().next().value
+    );
+  }
+}
+
 async function ctbHandleReturnWatchAlarm(
   onlyToken = ''
 ) {
@@ -2444,7 +2500,7 @@ async function ctbHandleReturnWatchAlarm(
     if (
       route.status === 'awaiting_job' &&
       route.uncertainSendAt &&
-      Date.now()-route.uncertainSendAt >= 90000
+      Date.now()-route.uncertainSendAt >= CTB_UNCERTAIN_SEND_WAIT_MS
     ) {
       await ctbChangeReturnRoute(
         route.token,['awaiting_job'],{
@@ -2475,6 +2531,9 @@ async function ctbHandleReturnWatchAlarm(
       tab.discarded === true ||
       !isTelegramDestinationUrl(tab.url)
     ) {
+      ctbTraceTelegramWatch(route,tab,{
+        ok:false,error:'telegram_tab_unavailable'
+      });
       await ctbChangeReturnRoute(
         route.token,
         [route.status],
@@ -2493,6 +2552,7 @@ async function ctbHandleReturnWatchAlarm(
         {
           action: 'ctbAutoReturnWatch',
           token: route.token,
+          chatKey:route.telegramChatKey || '',
           recoveryRoute:
             ctbCanRestoreTelegramRoute(route)
               ? {
@@ -2504,6 +2564,8 @@ async function ctbHandleReturnWatchAlarm(
               : null
         }
       );
+
+      ctbTraceTelegramWatch(route,tab,result);
 
       if (
         route.status === 'awaiting_job' &&
@@ -2577,6 +2639,9 @@ async function ctbHandleReturnWatchAlarm(
         status: route.status
       });
     } catch (error) {
+      ctbTraceTelegramWatch(route,tab,{
+        ok:false,error:'watch_message_failed'
+      });
       await ctbChangeReturnRoute(
         route.token,
         [route.status],
@@ -2732,7 +2797,7 @@ async function ctbHandleReturnJob(message, sender) {
 
   if (
     route.uncertainSendAt &&
-    Date.now()-route.uncertainSendAt >= 90000
+    Date.now()-route.uncertainSendAt >= CTB_UNCERTAIN_SEND_WAIT_MS
   ) {
     await ctbChangeReturnRoute(
       route.token,['awaiting_job'],{
@@ -3865,7 +3930,9 @@ async function ctbMaybeRefreshTelegram() {
 
     const routes = await ctbReadReturnRoutes();
     const waiting = routes.filter(
-      route => route.status === 'awaiting_result'
+      route => route.status === 'awaiting_result' ||
+        (route.status === 'awaiting_job' &&
+         route.uncertainSendAt > 0)
     );
     const tabIds = [...new Set(
       waiting.map(route => route.telegramTabId)
@@ -3879,7 +3946,18 @@ async function ctbMaybeRefreshTelegram() {
         route => route.telegramTabId === tabId
       );
 
+      const pendingJobs = related.filter(route =>
+        route.status === 'awaiting_job' &&
+        route.uncertainSendAt > 0
+      );
+
+      const jobOnly = pendingJobs.length === 1 &&
+        !related.some(route =>
+          route.status === 'awaiting_result'
+        );
+
       if (related.some(route =>
+        !(jobOnly && route.token === pendingJobs[0].token) &&
         [
           'sending', 'awaiting_job', 'collecting_result',
           'delivering', 'chain_dispatching', 'ambiguous',
@@ -3890,12 +3968,12 @@ async function ctbMaybeRefreshTelegram() {
         continue;
       }
 
-      const pending = related.filter(
+      const pending = jobOnly ? pendingJobs : related.filter(
         route => route.status === 'awaiting_result'
       );
       if (
         !pending.length ||
-        !pending.every(ctbCanRestoreTelegramRoute)
+        (!jobOnly && !pending.every(ctbCanRestoreTelegramRoute))
       ) {
         ctbTraceTelegramRefreshBlock(
           'route_not_recoverable', tabId
@@ -3939,6 +4017,8 @@ async function ctbMaybeRefreshTelegram() {
               token:route.token,
               jobId:route.jobId,
               status:route.status,
+              runStage:route.runStage,
+              uncertainSendAt:route.uncertainSendAt || 0,
               jobRecoveryAnchor:route.jobRecoveryAnchor
             }))
           },
