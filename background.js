@@ -5574,5 +5574,3 @@ if (chrome.notifications && chrome.notifications.onClicked) {
  focusBridgeNotificationTab(notificationId);
  });
 }
-
-importScripts('discovery.js');
