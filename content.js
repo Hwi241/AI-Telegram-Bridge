@@ -6,7 +6,7 @@ window.__AI_TELEGRAM_BRIDGE_CONTENT_LOADED__ = true;
 
 // content.js v5.0
 // Claude, ChatGPT, Gemini, Telegram 범용 지원
-const CTB_RUNTIME_BUILD = '088-1-test';
+const CTB_RUNTIME_BUILD = '088-4-test';
 const ctbTelegramRefreshDocumentId =
   Math.random().toString(36).slice(2) +
   Date.now().toString(36);
@@ -33,6 +33,7 @@ const SITE_NAME = { claude: 'Claude', chatgpt: 'ChatGPT', gemini: 'Gemini', tele
 const CTB_DIAG_KEY = 'ctb_diag_v1';
 
 const CTB_DIAG_CODES = {
+  draftSource:['visible','dom_only','editor_ui','format_only'],
   draft:[
     'detected','cleared','persistent',
     'input_changed','prepaste_blocked'
@@ -1663,12 +1664,51 @@ function ctbGptPostedInlineMatches(entry, expectedText) {
   return false;
 }
 
-function ctbAutoReturnHasDraft(input) {
-  return Boolean(
-    chatgpt_normalizeComposerText(
-      getContentEditablePlainText(input)
-    ).trim()
-  );
+function ctbAutoReturnText(input,trace=false) {
+  const shown=input.innerText;
+  const visible=chatgpt_normalizeComposerText(shown);
+  const raw=chatgpt_normalizeComposerText(input.textContent);
+
+  const read=(code,value)=>{
+    if (trace) ctbDiagEvent('draftSource',code);
+    return value;
+  };
+
+  if (!visible.trim() && !raw.trim())
+    return shown ? visible : raw;
+
+  if (/^[\s\u200c\u200d\u2060]+$/.test(visible+raw))
+    return read('format_only','');
+
+  if (visible.trim())
+    return read('visible',visible);
+
+  if (typeof shown==='string' &&
+      input.id==='prompt-textarea') {
+    const it=input.ownerDocument.createTreeWalker(input,4);
+    let found=false;
+
+    for (let t=it.nextNode();t;t=it.nextNode()) {
+      if (!chatgpt_normalizeComposerText(t.data).trim())
+        continue;
+
+      const p=t.parentElement;
+
+      if (!p || p===input || p.childElementCount ||
+          p.getAttribute('contenteditable')!=='false' ||
+          (!p.hidden &&
+           p.getAttribute('aria-hidden')!=='true') ||
+          (!p.hasAttribute('data-placeholder') &&
+           !p.hasAttribute('data-lexical-placeholder')))
+        return read('dom_only',raw);
+
+      found=true;
+    }
+
+    if (found) return read('editor_ui','');
+  }
+
+  return read('dom_only',raw);
 }
 
 function ctbReadAutoReturnInputState(url) {
@@ -1684,10 +1724,6 @@ function ctbReadAutoReturnInputState(url) {
   const input = chatgpt_getInputEl();
 
   if (!input) return {state:'missing'};
-
-  if (ctbAutoReturnHasDraft(input)) {
-    return {state:'draft',input};
-  }
 
   const attachments = chatgpt_getAttachmentState(input);
 
@@ -1707,9 +1743,6 @@ async function ctbWaitForAutoReturnInput(
   baseline = ctbGetGptUserTurnSnapshot()
 ) {
 
-  let draftInput=null;
-  let emptyConfirmed=false;
-
   for (let attempt = 0; attempt <= 10; attempt++) {
     if (attempt > 0) {
       const current = ctbGetGptUserTurnSnapshot();
@@ -1722,53 +1755,6 @@ async function ctbWaitForAutoReturnInput(
     }
 
     const result = ctbReadAutoReturnInputState(url);
-
-    if (result.state==='draft') {
-      if (!draftInput) {
-        draftInput=result.input;
-        ctbDiagEvent('draft','detected');
-      }
-
-      if (draftInput!==result.input) {
-        ctbDiagEvent('draft','input_changed');
-        return {state:'draft'};
-      }
-
-      emptyConfirmed=false;
-
-      if (attempt===10 || !baseline?.last?.key) {
-        ctbDiagEvent('draft','persistent');
-        return {state:'draft'};
-      }
-
-      await sleep(400);
-      continue;
-    }
-
-    if (draftInput) {
-      if (result.state==='missing') {
-        ctbDiagEvent('draft','input_changed');
-        return {state:'draft'};
-      }
-
-      if (result.state==='ready') {
-        if (result.input!==draftInput) {
-          ctbDiagEvent('draft','input_changed');
-          return {state:'draft'};
-        }
-
-        if (!emptyConfirmed) {
-          if (attempt===10) return {state:'draft'};
-          emptyConfirmed=true;
-          await sleep(400);
-          continue;
-        }
-
-        ctbDiagEvent('draft','cleared');
-      } else {
-        emptyConfirmed=false;
-      }
-    }
 
     if (
       !['missing','streaming'].includes(result.state) ||
@@ -1880,7 +1866,7 @@ async function ctbConfirmGptAutoReturnSend(
 
     const empty = !!input &&
       chatgpt_normalizeComposerText(
-        getContentEditablePlainText(input)
+        ctbAutoReturnText(input)
       ) === '' &&
       attachment.count === 0 &&
       !attachment.busy;
@@ -3301,14 +3287,12 @@ function chatgpt_pasteAutoReturnOnce(
 
  const range = doc.createRange();
  range.selectNodeContents(input);
- range.collapse(false);
  selection.removeAllRanges();
  selection.addRange(range);
 
  if (
    !input.isConnected ||
-   chatgpt_getInputEl()!==input ||
-   ctbAutoReturnHasDraft(input)
+   chatgpt_getInputEl()!==input
  ) {
    ctbDiagEvent('draft','prepaste_blocked');
    return false;
@@ -3690,7 +3674,7 @@ function chatgpt_waitForReadyAndSend(
  const currentText =
  String(
  chatgpt_normalizeComposerText(
- getContentEditablePlainText(input)
+ requireExactText === true ? ctbAutoReturnText(input) : getContentEditablePlainText(input)
  ) || ''
  );
 
@@ -3847,7 +3831,7 @@ function chatgpt_waitForReadyAndSend(
  if (requireExactText === true) {
  const latestText =
  chatgpt_normalizeComposerText(
- getContentEditablePlainText(latestInput)
+ ctbAutoReturnText(latestInput)
  );
 
  const latestMode =
@@ -4116,7 +4100,7 @@ async function chatgpt_pasteInput(
  const changeTracker = {
  text:
  chatgpt_normalizeComposerText(
- getContentEditablePlainText(input)
+ autoReturnInput ? ctbAutoReturnText(input) : getContentEditablePlainText(input)
  ),
  attachmentCount:
  attachmentStateBefore.count,
@@ -16195,7 +16179,6 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           target:'GPT 원본 대화 또는 사용자 메시지 변경',
           busy:'ChatGPT 기존 전송 진행 중',
           missing:'ChatGPT 입력창 없음',
-          draft:'작성 중인 ChatGPT 입력 내용이 있어 자동전송 차단',
           streaming:'ChatGPT가 현재 답변 중이어서 자동전송 차단',
           attachment:'기존 ChatGPT 첨부파일 또는 업로드 작업이 있어 자동전송 차단'
         };
