@@ -6,7 +6,7 @@ window.__AI_TELEGRAM_BRIDGE_CONTENT_LOADED__ = true;
 
 // content.js v5.0
 // Claude, ChatGPT, Gemini, Telegram 범용 지원
-const CTB_RUNTIME_BUILD = '087-9-test';
+const CTB_RUNTIME_BUILD = '088-1-test';
 const ctbTelegramRefreshDocumentId =
   Math.random().toString(36).slice(2) +
   Date.now().toString(36);
@@ -33,6 +33,10 @@ const SITE_NAME = { claude: 'Claude', chatgpt: 'ChatGPT', gemini: 'Gemini', tele
 const CTB_DIAG_KEY = 'ctb_diag_v1';
 
 const CTB_DIAG_CODES = {
+  draft:[
+    'detected','cleared','persistent',
+    'input_changed','prepaste_blocked'
+  ],
   chain: [
     'A','B','C','D','E','F','G','H',
     'I','J','K','L','M','N',
@@ -1659,6 +1663,14 @@ function ctbGptPostedInlineMatches(entry, expectedText) {
   return false;
 }
 
+function ctbAutoReturnHasDraft(input) {
+  return Boolean(
+    chatgpt_normalizeComposerText(
+      getContentEditablePlainText(input)
+    ).trim()
+  );
+}
+
 function ctbReadAutoReturnInputState(url) {
   if (
     SITE !== 'chatgpt' ||
@@ -1673,11 +1685,9 @@ function ctbReadAutoReturnInputState(url) {
 
   if (!input) return {state:'missing'};
 
-  if (
-    chatgpt_normalizeComposerText(
-      getContentEditablePlainText(input)
-    ).trim()
-  ) return {state:'draft'};
+  if (ctbAutoReturnHasDraft(input)) {
+    return {state:'draft',input};
+  }
 
   const attachments = chatgpt_getAttachmentState(input);
 
@@ -1697,6 +1707,9 @@ async function ctbWaitForAutoReturnInput(
   baseline = ctbGetGptUserTurnSnapshot()
 ) {
 
+  let draftInput=null;
+  let emptyConfirmed=false;
+
   for (let attempt = 0; attempt <= 10; attempt++) {
     if (attempt > 0) {
       const current = ctbGetGptUserTurnSnapshot();
@@ -1709,6 +1722,53 @@ async function ctbWaitForAutoReturnInput(
     }
 
     const result = ctbReadAutoReturnInputState(url);
+
+    if (result.state==='draft') {
+      if (!draftInput) {
+        draftInput=result.input;
+        ctbDiagEvent('draft','detected');
+      }
+
+      if (draftInput!==result.input) {
+        ctbDiagEvent('draft','input_changed');
+        return {state:'draft'};
+      }
+
+      emptyConfirmed=false;
+
+      if (attempt===10 || !baseline?.last?.key) {
+        ctbDiagEvent('draft','persistent');
+        return {state:'draft'};
+      }
+
+      await sleep(400);
+      continue;
+    }
+
+    if (draftInput) {
+      if (result.state==='missing') {
+        ctbDiagEvent('draft','input_changed');
+        return {state:'draft'};
+      }
+
+      if (result.state==='ready') {
+        if (result.input!==draftInput) {
+          ctbDiagEvent('draft','input_changed');
+          return {state:'draft'};
+        }
+
+        if (!emptyConfirmed) {
+          if (attempt===10) return {state:'draft'};
+          emptyConfirmed=true;
+          await sleep(400);
+          continue;
+        }
+
+        ctbDiagEvent('draft','cleared');
+      } else {
+        emptyConfirmed=false;
+      }
+    }
 
     if (
       !['missing','streaming'].includes(result.state) ||
@@ -3244,6 +3304,26 @@ function chatgpt_pasteAutoReturnOnce(
  range.collapse(false);
  selection.removeAllRanges();
  selection.addRange(range);
+
+ if (
+   !input.isConnected ||
+   chatgpt_getInputEl()!==input ||
+   ctbAutoReturnHasDraft(input)
+ ) {
+   ctbDiagEvent('draft','prepaste_blocked');
+   return false;
+ }
+
+ const finalAttachment=chatgpt_getAttachmentState(input);
+
+ if (
+   finalAttachment.count ||
+   finalAttachment.busy ||
+   chatgpt_isStreaming()
+ ) {
+   ctbDiagEvent('draft','prepaste_blocked');
+   return false;
+ }
 
  return dispatchPasteText(
  input,
