@@ -6,7 +6,7 @@ window.__AI_TELEGRAM_BRIDGE_CONTENT_LOADED__ = true;
 
 // content.js v5.0
 // Claude, ChatGPT, Gemini, Telegram 범용 지원
-const CTB_RUNTIME_BUILD = '088-4-test';
+const CTB_RUNTIME_BUILD = '088-4-71-test';
 const ctbTelegramRefreshDocumentId =
   Math.random().toString(36).slice(2) +
   Date.now().toString(36);
@@ -1106,173 +1106,26 @@ function chatgpt_isVisible(el) {
  return rect.width > 0 && rect.height > 0;
 }
 
-function chatgpt_getVisibleInnerText(el) {
- if (!el || !chatgpt_isVisible(el)) {
-   return '';
- }
-
- if (
-   el.closest(
-     '[hidden], [aria-hidden="true"], [inert]'
-   )
- ) {
-   return '';
- }
-
- const value = typeof el.innerText === 'string' ?
-   el.innerText :
-   '';
-
- return String(value)
-   .replace(/\u200b/g, '')
-   .replace(/\s+/g, ' ')
-   .trim();
-}
-
-function chatgpt_hasVisibleSearchInLatestTurn() {
- const assistantMessages = Array.from(
-   document.querySelectorAll(
-     '[data-message-author-role="assistant"]'
-   )
- );
-
- if (!assistantMessages.length) {
-   return false;
- }
-
- const latestAssistant =
-   assistantMessages[assistantMessages.length - 1];
-
- const latestTurn =
-   latestAssistant.closest(
-     '[data-testid^="conversation-turn-"]'
-   ) ||
-   latestAssistant.closest('article') ||
-   latestAssistant.parentElement;
-
- if (!latestTurn) {
-   return false;
- }
-
- const candidates = Array.from(
-   latestTurn.querySelectorAll(
-     '[role="status"], ' +
-     '[aria-live], ' +
-     '[data-testid*="search"], ' +
-     '[data-testid*="browse"], ' +
-     '[data-testid*="web"], ' +
-     'span, p'
-   )
- );
-
- const searchPattern = /^(?:웹\s*)?검색(?:하는)?\s*중(?:입니다)?(?:\s|[.…·•:：-]|$)/i;
-
- const matchingElements = candidates.slice(-180).filter(function(el) {
-   const text = chatgpt_getVisibleInnerText(el);
-
-   if (!text || text.length > 120) {
-     return false;
-   }
-
-   if (!searchPattern.test(text)) {
-     return false;
-   }
-
-   const hasMatchingVisibleChild =
-     Array.from(el.children || []).some(function(child) {
-       const childText =
-         chatgpt_getVisibleInnerText(child);
-       return (
-         childText &&
-         childText.length <= 120 &&
-         searchPattern.test(childText)
-       );
-     });
-
-   return !hasMatchingVisibleChild;
- });
-
- const hasVisibleSearch = matchingElements.length > 0;
-
- if (hasVisibleSearch) {
-   chatgpt_hasVisibleSearchInLatestTurn.__lastSeenAt = Date.now();
- }
-
- return hasVisibleSearch;
-}
-function chatgpt_hasActiveWorkIndicator() {
- if (chatgpt_hasVisibleSearchInLatestTurn()) {
- return true;
- }
-
- const activeControls = Array.from(document.querySelectorAll(
- 'button[data-testid*="stop"], ' +
- 'button[aria-label*="Stop"], ' +
- 'button[aria-label*="stop"], ' +
- 'button[aria-label*="중지"], ' +
- '[aria-busy="true"], ' +
- '[role="progressbar"]'
- ));
-
- if (activeControls.some(chatgpt_isVisible)) {
- return true;
- }
-
- const statusElements = Array.from(document.querySelectorAll(
- '[role="status"], ' +
- '[data-testid*="search"], ' +
- '[data-testid*="thinking"], ' +
- '[data-testid*="tool"]'
- ));
-
- const activeTextPatterns = [
- /^(웹\s*)?검색\s*중/i,
- /^자료를\s*찾는\s*중/i,
- /^생각\s*중/i,
- /^분석\s*중/i,
- /^searching(?:\s+the\s+web)?/i,
- /^browsing/i,
- /^thinking/i,
- /^analyzing/i,
- /^reading/i
- ];
-
- return statusElements.slice(-30).some(function(el) {
- if (!chatgpt_isVisible(el)) return false;
-
- const text = chatgpt_getVisibleInnerText(el);
-
- if (!text || text.length > 120) return false;
-
- return activeTextPatterns.some(function(pattern) {
- return pattern.test(text);
- });
- });
-}
-
-const CHATGPT_SEARCH_TRANSITION_GRACE_MS = 8000;
-
+// ChatGPT generation is signalled by its visible stop control. Reply text,
+// search history, upload progress and the AI-TG panel are not generation state.
 function chatgpt_isStreaming() {
- const activeWork = chatgpt_hasActiveWorkIndicator();
-
- if (activeWork) {
-   return true;
- }
-
- const lastVisibleSearchAt = Number(
-   chatgpt_hasVisibleSearchInLatestTurn.
-   __lastSeenAt || 0
- );
-
- if (
-   lastVisibleSearchAt > 0 &&
-   Date.now() - lastVisibleSearchAt <
-   CHATGPT_SEARCH_TRANSITION_GRACE_MS
- ) {
-   return true;
- }
-
- return false;
+  const buttons = document.querySelectorAll(
+    'button[data-testid="stop-button"], button[data-testid="stop-generating-button"], ' +
+    'button#composer-submit-button, button[aria-label*="stop" i], button[aria-label*="중지"]'
+  );
+  for (const button of buttons) {
+    if (!chatgpt_isVisible(button) || button.closest(
+      '[hidden],[aria-hidden="true"],[inert],nav,aside,[role="navigation"],' +
+      'article,[data-testid^="conversation-turn-"],[data-message-author-role],[data-turn],pre,code'
+    )) continue;
+    if (button.matches('[data-testid="stop-button"],[data-testid="stop-generating-button"]')) return true;
+    const label = (button.getAttribute('aria-label') || '').trim();
+    if (!/^(?:stop(?: generating(?: response)?| response| responding| streaming)?|(?:(?:응답|답변)(?:\s*생성)?|생성|작성|출력)?\s*중지)(?:하기)?$/i.test(label)) continue;
+    if (button.id === 'composer-submit-button') return true;
+    const composer = chatgpt_getComposerForm(chatgpt_getInputEl());
+    if (composer?.contains(button)) return true;
+  }
+  return false;
 }
 
 const ctbChainWatcher = {
@@ -1664,7 +1517,26 @@ function ctbGptPostedInlineMatches(entry, expectedText) {
   return false;
 }
 
+// A ProseMirror hint can have visible text while being excluded from editing.
+// A single text node outside the marked, non-editable hint keeps the draft intact.
+function ctbOnlyHints54(input) {
+  if (!input?.matches?.('.ProseMirror[contenteditable="true"]') || input.value ||
+      input.querySelector('img:not(.ProseMirror-separator),video,audio,iframe,canvas,[data-mention],[contenteditable="true"]')) return false;
+  const walker = input.ownerDocument.createTreeWalker(input, 4);
+  let found = false;
+  for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+    if (!text.data) continue;
+    const inside = selector => input.contains(text.parentElement.closest(selector));
+    if (!inside('[contenteditable="false"]') || !inside('[aria-hidden="true"]') ||
+        !inside('[data-placeholder],[data-lexical-placeholder],.placeholder,.ProseMirror-placeholder,[data-testid*="placeholder"]') ||
+        !inside('.ProseMirror-widget,[data-slate-zero-width],[data-decoration],[data-suggestion],[data-autocomplete]')) return false;
+    found = true;
+  }
+  return found;
+}
+
 function ctbAutoReturnText(input,trace=false) {
+  if (ctbOnlyHints54(input)) return '';
   const shown=input.innerText;
   const visible=chatgpt_normalizeComposerText(shown);
   const raw=chatgpt_normalizeComposerText(input.textContent);
@@ -2776,7 +2648,7 @@ function ctbChainStartWatcher(options) {
           ) return;
 
           if (runtimeError || response?.ok !== true) {
-            ctbChainTrace(
+            note12(runtimeError?'연결':response?.error,ctbChainWatcher.conversationUrl);ctbChainTrace(
               'L: 전송 실패 · ' +
               String(
                 runtimeError?.message ||
@@ -3265,7 +3137,8 @@ function chatgpt_pasteOnce(
 
 function chatgpt_pasteAutoReturnOnce(
  input,
- expectedText
+ expectedText,
+ directGuard54
 ) {
  if (!input || !input.isConnected) {
  return false;
@@ -3277,6 +3150,8 @@ function chatgpt_pasteAutoReturnOnce(
  input.focus();
  }
 
+ const blocked54=()=>directGuard54&&(!directGuard54()||ctbAutoReturnText(input)||String(input.value||''));
+ if(blocked54())return false;
  const doc = input.ownerDocument || document;
  const view = doc.defaultView || window;
  const selection = view.getSelection();
@@ -3301,7 +3176,7 @@ function chatgpt_pasteAutoReturnOnce(
  const finalAttachment=chatgpt_getAttachmentState(input);
 
  if (
-   finalAttachment.count ||
+   blocked54() || finalAttachment.count ||
    finalAttachment.busy ||
    chatgpt_isStreaming()
  ) {
@@ -3894,6 +3769,7 @@ function chatgpt_waitForReadyAndSend(
  finished = true;
  cleanup();
 
+ const clickOnce44=()=>{
  try {
  latestButton.click();
  } catch (error) {
@@ -3918,6 +3794,8 @@ function chatgpt_waitForReadyAndSend(
  ? 'attachment'
  : 'inline'
  });
+ };
+ clickOnce44();
  };
 
  scopeObserver =
@@ -4040,12 +3918,44 @@ function chatgpt_waitForReadyAndSend(
  });
 }
 
+// Direct replies use a single paste and one click. The authenticated payload
+// was checked before paste. Rich-text layout is not the original message.
+async function chatgpt_sendDirect63(input,text,options) {
+ const blocked=code=>({ok:false,sent:false,code});
+ const guard=options.guard44;
+ if(!guard()||!chatgpt_pasteAutoReturnOnce(input,text,guard))return blocked('PASTE_BLOCKED');
+ // The editor can fire trusted input events synchronously while handling paste.
+ options.pasted63();
+ const until=Math.min(options.until63,Date.now()+45000);
+ let waiting='PASTE_EMPTY';
+ while(Date.now()<until){
+   if(!guard())return blocked('GUARD_HOLD');
+   if(options.notice63())continue;
+   const ready=()=>chatgpt_findSendButton(input,chatgpt_getComposerForm(input),true);
+   if(ready()&&ctbAutoReturnText(input).trim()){
+       const verified=await Promise.race([
+         options.verifyTab44(),new Promise(resolve=>setTimeout(()=>resolve(false),3500))
+       ]).catch(()=>false);
+       if(!verified)return blocked('TAB_CHANGED');
+       const button=ready();
+       if(button){
+         try{button.click()}catch{return blocked('CLICK_ERROR')}
+         return {ok:true,pasted:true,sent:true,sendAttempted:true,transferMode:'inline'};
+       }
+   }
+   waiting=ctbAutoReturnText(input).trim()?'BUTTON_NOT_READY':'PASTE_EMPTY';
+   await new Promise(resolve=>setTimeout(resolve,150));
+ }
+ return blocked(waiting);
+}
+
 async function chatgpt_pasteInput(
  text,
  autoSend,
  expectedConversationUrl,
  transferOptions
 ) {
+ if (direct44.blocked() && !transferOptions?.guard44) return {ok:false,error:'VM 직접 자동화 사용 중'};
  if (chatgpt_pasteInput.__busy) {
  return {
  ok: false,
@@ -4086,6 +3996,9 @@ async function chatgpt_pasteInput(
  };
  }
 
+ if (options.guard44) {
+   return await chatgpt_sendDirect63(input,expectedText,options);
+ }
  const attachmentStateBefore =
  chatgpt_getAttachmentState(
  input
@@ -10611,7 +10524,6 @@ async function telegram_sendWholeTextOnce(
         );
 
         await onBeforeSend(outgoingBaseline);
-
         const afterInput =
           telegram_getTransferComposer(transferContext);
 
@@ -11990,6 +11902,632 @@ function getAutoReturnRouteStatusView(status) {
   return views[status] || null;
 }
 
+
+const errors12='연결 설정 중복 원본 복사 입력 시간 저장 스캔 Telegram 전송'.split(' ')
+function note12(e,url=location.href){
+ try{
+ const i=errors12.findIndex(k=>String(e).includes(k))
+ sessionStorage['tg12e'+telegram_cacheHashText(new URL(url).pathname)]=i<0?10:i
+ }catch{}
+}
+// AI-TG 011-44. Shared by the isolated content script, worker and VM controller.
+function makeDirectKit44(){
+  const id=/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
+  const validId=s=>typeof s==='string'&&id.test(s);
+  const hex=s=>typeof s==='string'&&/^[a-f0-9]{64}$/.test(s);
+  const job=s=>typeof s==='string'&&/^J-[0-9]{4,12}$/.test(s);
+  const project=s=>typeof s==='string'&&/^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$/.test(s);
+  function room(href){
+    const s=String(href||'').match(/^https:\/\/chatgpt\.com\/(?:g\/[^/?#]+\/)?c\/([a-f0-9-]+)\/?$/);
+    return s&&validId(s[1])?s[1]:'';
+  }
+  const size=s=>new TextEncoder().encode(s).length;
+  // The title is user text. Only the private transport needs a short token.
+  function parse(s){
+    if(typeof s!=='string'||!s.isWellFormed()||size(s)>120000)return null;
+    const lines=s.replace(/\r\n?/g,'\n').trim().split('\n');
+    if(lines.shift()?.trim()!=='/run'||lines.at(-1)?.trim()!=='실행해'||
+       !lines.slice(0,-1).some(x=>x.trim())||lines.some(x=>
+       /^\s*(?:\/(?:run2?|auto2?|fullauto2?)(?:\s|$)|(?:REQUEST_ID|CODEX_MODEL|CODEX_SPEED)\s*:)/i.test(x)))return null;
+    const label=/^\s*\[([^\]\n]+)\]/.exec(lines[0])?.[1]?.trim();
+    const stage=/^[a-zA-Z0-9-]{1,40}$/.test(label||'')?label:'RUN';
+    return {stage,prompt:lines.join('\n')};
+  }
+  function normalizeReply(s){
+    return typeof s==='string'?s.replace(/\r\n?/g,'\n').replace(/\u00a0/g,' ')
+      .replace(/\u200b/g,'').replace(/[ \t]+\n/g,'\n').replace(/\n+$/g,''):s;
+  }
+  function report(s){
+    return typeof s==='string'&&s.isWellFormed()&&!!s.trim()&&size(s)<=120000&&!s.includes('\0');
+  }
+
+  const binding=b=>b&&validId(b.room)&&validId(b.aid)&&validId(b.uid)&&b.uid!==b.aid&&
+    validId(b.epoch)&&hex(b.hash)&&project(b.project)&&typeof b.stage==='string'&&
+    /^[A-Za-z0-9-]{1,40}$/.test(b.stage);
+  const fields=['room','uid','aid','epoch','hash','stage','project'];
+  const equal=(a,b)=>!!binding(a)&&!!binding(b)&&fields.every(k=>a[k]===b[k]);
+  const route=b=>Object.fromEntries(fields.map(k=>[k,b[k]]));
+  const eligible=(s,b)=>s?.on===true&&binding(b)&&s.epoch===b.epoch&&s.room===b.room&&
+    (validId(s.base)?s.base!==b.aid:s.seen!==b.uid)&&
+    (!s.pending||equal(s.pending,b))&&!s.hold;
+  const key=room=>'ctb.direct44.'+room;
+  return {validId,hex,room,job,project,size,normalizeReply,report,parse,binding,equal,route,eligible,key};
+}
+// Direct return compares the text before sending only.
+function makeTurnCheck44(kit){
+  const hidden='[hidden],[aria-hidden="true"],[inert],[aria-busy="true"],[data-truncated="true"],[data-markdown-copy="exclude"]';
+  const belongs=(turn,n)=>n===turn||turn.contains(n);
+  const after=(a,b)=>{const x=a.compareDocumentPosition(b);return !(x&1)&&!!(x&4)&&!a.contains(b)&&!b.contains(a)};
+  function idOf(entry){
+    if(!entry?.message||!entry.turn||!belongs(entry.turn,entry.message))return '';
+    const candidates=new Set();
+    for(const n of [entry.message,entry.turn]){
+      const d=n.getAttribute('data-message-id');
+      if(d){if(!kit.validId(d))return '';candidates.add(d)}
+      const key=n.getAttribute('data-chatgpt-search-unit-key');
+      if(key?.endsWith(':user')&&kit.validId(key.slice(0,-5)))candidates.add(key.slice(0,-5));
+    }
+    if(candidates.size===0){
+      const k=entry.turn.getAttribute('data-turn-key');
+      if(kit.validId(k))candidates.add(k);
+    }
+    return candidates.size===1?[...candidates][0]:'';
+  }
+  const hash=async s=>Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(s))),x=>x.toString(16).padStart(2,'0')).join('');
+  const visible=n=>n.isConnected&&!n.closest(hidden)&&getComputedStyle(n).display!=='none'&&
+    getComputedStyle(n).visibility!=='hidden'&&n.getClientRects().length>0;
+  return {idOf,hash,visible,after};
+}
+// 011-50. Read only the sidebar. No conversation body, search snippets or message text.
+function sidebarReader50(doc,win,kit){
+  const scope='nav,[role="navigation"],#stage-slideover-sidebar,#sidebar,[data-testid="sidebar"],aside';
+  const menu='button[aria-haspopup="menu"],[role=button][aria-haspopup="menu"],button[data-testid*="options"],button[aria-label*="옵션"],button[aria-label*="options" i]';
+  const all=(n,s)=>Array.from(n.querySelectorAll(s));
+  const label=s=>String(s||'').normalize('NFC').replace(/[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g,' ').replace(/\s+/g,' ').trim();
+  const norm=s=>label(s).toLowerCase().replace(/\s+/g,'');
+  const exactPin=s=>/^(고정됨|고정|고정된채팅|고정한채팅|고정된대화|pinned|pinnedchat|pinnedchats)$/.test(norm(s));
+  const recent=s=>/^(최근|최근항목|최근채팅|내채팅|recents?|recentchats|yourchats)$/.test(norm(s));
+  function snapshot(){
+    const found=new Map();
+    const parents=new Map();
+    for(const a of all(doc,'a[href]')){
+      const side=a.closest(scope);
+      if(!side||side.closest('main,article,[data-message-author-role]')||a.closest('main,article,[data-message-author-role],[role=dialog],[role=menu],template'))continue;
+      const url=a.origin+a.pathname,room=kit.room(url);
+      if(!room||a.origin!==win.location.origin||a.username||a.password)continue;
+      let row=a;
+      while(row.parentElement&&row.parentElement!==doc.body&&!row.parentElement.matches(scope)&&all(row.parentElement,'a[href]').length===1)row=row.parentElement;
+      const section=a.closest('section');
+      const hasMenu=!!row.querySelector(menu);
+      const dir=a.querySelector('[dir=auto]')||a.querySelector('.truncate');
+      if(!dir&&!hasMenu&&!a.matches('[data-sidebar-item],[data-testid^=history-item]'))continue;
+      const title=label(dir?.textContent||a.getAttribute('title')||a.textContent).slice(0,180);
+      if(!title)continue;
+      const marker=all(row,'span,svg title,[title],[aria-label],[data-testid],[data-pinned],[data-is-pinned],.sr-only').some(n=>
+        !a.contains(n)&&(exactPin(n.textContent)||exactPin(n.getAttribute('title'))||exactPin(n.getAttribute('aria-label'))||
+        /^(pinned|pinned-chat|pin-indicator)$/.test(n.getAttribute('data-testid')||'')||n.matches('[data-is-pinned=true],[data-pinned=true]')));
+      const explicit=!!a.closest('[data-pinned=true],[data-is-pinned=true],[data-testid=pinned-chats]')||
+        !!row.querySelector('[data-pinned=true],[data-is-pinned=true],[aria-label="Pinned"],[aria-label="고정됨"]');
+      let kind='';
+      if(section){
+        if(!parents.has(section)){
+          const texts=all(section,'h1,h2,h3,h4,h5,h6,[role=heading],header,button,[role=button]').filter(n=>!n.closest('a[href]')&&n.closest('section')===section).map(n=>n.getAttribute('aria-label')||n.textContent);
+          parents.set(section,texts.some(recent)?'recent':texts.some(exactPin)?'pin':'');
+        }
+        kind=parents.get(section);
+      }
+      const pin=marker||explicit||kind==='pin';
+      if(found.has(room)&&!pin)continue;
+      found.set(room,{node:a,title,room,url,pin,kind});
+    }
+    return [...found.values()];
+  }
+  function scrollBox(item){
+    for(let n=item?.node?.parentElement;n&&n!==doc.documentElement&&n!==doc.body;n=n.parentElement){
+      if(n.clientHeight>0&&n.scrollHeight>n.clientHeight+8&&/(auto|scroll)/.test(win.getComputedStyle(n).overflowY))return n;
+    }
+  }
+  const simple=({title,url,pin})=>({title,url,pin});
+  let last=null;
+  async function read(m,quiet){
+    const first=snapshot();
+    if(!first.length)return {code:'NO_SIDE'};
+    const current=first.filter(r=>r.kind==='recent'&&!r.pin);
+    const recents=(current.length?current:first.filter(r=>!r.pin));
+    if(m.act==='home')return {code:'OK',items:[...first.filter(r=>r.pin),...recents.slice(0,5)].map(simple)};
+    const query=norm(m.q);
+    if(!query)return {code:'STALE'};
+    const scroll=scrollBox(recents.at(-1))||scrollBox(first.at(-1));
+    const url=win.location.href;
+    let touched=false;
+    const touch=e=>{if(e.isTrusted)touched=true};
+    const start=scroll?.scrollTop||0;
+    const valid=()=>!touched&&win.location.href===url&&Date.now()<m.until-200&&scroll?.isConnected&&quiet();
+    const saved=m.act==='deeper'&&last?.q===query&&last.until>Date.now()&&last.url===url?last:null;
+    const matches=new Map(saved?.matches||[]);
+    let depth=saved?.depth||0;
+    const remember=rows=>{for(const r of rows)if(norm(r.title).includes(query)&&matches.size<300)matches.set(r.room,simple(r))};
+    remember(first);
+    const events=['wheel','pointerdown','keydown','touchstart','input'];
+    for(const e of events)doc.addEventListener(e,touch,true);
+    try{
+      if(valid()&&(!matches.size||m.act==='deeper')){
+        let priorCount=matches.size;
+        if(depth>0)scroll.scrollTop=Math.max(0,depth-scroll.clientHeight*.25);
+        for(let i=0;i<12&&valid()&&matches.size<300;i++){
+          const before=scroll.scrollHeight;
+          const target=Math.min(before,scroll.scrollTop+Math.max(350,scroll.clientHeight*.85));
+          scroll.scrollTop=target;
+          depth=scroll.scrollTop;
+          let list;
+          for(let attempt=0;attempt<6;attempt++){
+            await new Promise(r=>setTimeout(r,115));
+            if(!valid())break;
+            list=snapshot();remember(list);
+            if(matches.size>priorCount||scroll.scrollHeight>before||scroll.scrollTop+scroll.clientHeight<before-4)break;
+          }
+          if(matches.size>priorCount||scroll.scrollHeight===before&&scroll.scrollTop+scroll.clientHeight>=before-4)break;
+        }
+      }
+    }finally{
+      for(const e of events)doc.removeEventListener(e,touch,true);
+      if(scroll?.isConnected&&!touched&&win.location.href===url&&scroll.scrollTop!==start)scroll.scrollTop=start;
+    }
+    if(touched||url!==win.location.href)return {code:'CHANGED'};
+    last={q:query,url,until:Date.now()+600000,depth,matches:[...matches]};
+    return {code:'OK',items:[...matches.values()],partial:true,deeper:!!scroll&&matches.size<300};
+  }
+  return {read,snapshot};
+}
+
+// 011-49. Remember explicit preferences and establish a baseline for unset rooms.
+// Only acknowledge the Pro usage notice for a pending direct reply.
+function acknowledgePro55(doc){
+  const flat=s=>String(s||'').normalize('NFC').replace(/\s+/g,'').toLowerCase();
+  const controls='button,[role="button"]';
+  const excluded='article,[data-message-author-role],[data-turn],[data-chatgpt-search-unit-key],[data-markdown-text-style],pre,code,[contenteditable="true"],[hidden],[inert],[aria-hidden="true"]';
+  const enabled=b=>{
+    if(!b.isConnected||b.disabled||b.closest(excluded+', [aria-disabled="true"]')||!b.getClientRects().length)return false;
+    const style=doc.defaultView.getComputedStyle(b);
+    return style.visibility==='visible'&&style.pointerEvents!=='none'&&Number(style.opacity)>0;
+  };
+  const buttons=[...doc.querySelectorAll(controls)].filter(b=>
+    flat(b.textContent||b.getAttribute('aria-label'))==='알겠습니다'&&enabled(b));
+  if(buttons.length!==1)return false;
+  const button=buttons[0];
+  if(button.closest('a[href]')||button.form&&button.type==='submit')return false;
+  const pro=/^(?:pro|프로)(?:는|모드는|를사용하면|사용시)사용(?:량)?한도를더빠르게(?:소진|소모)합니다[.!]?$/;
+  for(let box=button.parentElement;box&&box!==doc.body;box=box.parentElement){
+    if(box.matches('main,form,article')||box.querySelector('input,textarea,select,a[href],[role="checkbox"],[contenteditable="true"]'))break;
+    const label=flat(box.innerText);
+    if(label.length>100)break;
+    if(!pro.test(label.replace('알겠습니다','')))continue;
+    if([...box.querySelectorAll(controls)].some(b=>b!==button&&enabled(b)))return false;
+    button.click();
+    return true;
+  }
+  return false;
+}
+
+
+
+const direct44=(()=>{
+  // Without a paired Tab Control extension, keep the original Telegram route available.
+  const ids = chrome.runtime.getManifest().externally_connectable?.ids;
+  const controller = Array.isArray(ids) && ids.length === 1 && /^[a-p]{32}$/.test(ids[0]) ? ids[0] : null;
+  if (!controller) return {mount() {}, blocked: () => false, mode49: () => 'OFF'};
+
+ const K=makeDirectKit44(), A=makeTurnCheck44(K);
+ const url=()=>normalizeAutoReturnConversationUrl(location.href), room=()=>K.room(url());
+ let activeRoom='',state=null,pending=false,version=0,box,label,caption,control,error='';
+ const latest=()=>ctbGetGptUserTurnSnapshot();
+ const current=()=>state?.on&&activeRoom===room()&&state.room===activeRoom;
+ const blocked=()=>SITE==='chatgpt'&&!!room()&&(!state||activeRoom!==room()||state.on||pending);
+ // Only use identifiers attached to the assistant text that owns this code.
+ // A turn key or the prefix of a search-unit key can name the user's question.
+ function answer46(c,root,uid,stats={}){
+   const ids=new Set();
+   const role='[data-message-author-role="assistant"],[data-turn="assistant"],[data-conversation-role="assistant"]';
+   const search='[data-chatgpt-search-unit-key$=":assistant"]';
+   const listAttr='data-chatgpt-search-message-ids';
+   const user='[data-message-author-role="user"],[data-turn="user"],[data-chatgpt-search-unit-key$=":user"]';
+   let invalid=false;
+   Object.assign(stats,{explicit:0,listed:0,groupIsUser:0,conflict:0});
+   const put=id=>{
+     if(!K.validId(id)||id===uid){invalid=true;return;}
+     ids.add(id);
+   };
+   if(!c?.turn||!root||!c.turn.contains(root)||!c.assistant?.contains(root)||root.closest(user))return '';
+   for(let n=root;n;n=n.parentElement){
+     if(n.matches(role)||n.matches(search)){
+       const id=n.getAttribute('data-message-id');
+       if(id!==null){stats.explicit++;put(id)}
+       if(n.getAttribute('data-chatgpt-search-unit-key')===uid+':assistant')stats.groupIsUser=1;
+       const list=n.getAttribute(listAttr);
+       if(list!==null){
+         const found=list.match(/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}/g)||[];
+         const rest=list.replace(/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}/g,'');
+         if(!found.length||!/^[\s,\[\]"']*$/.test(rest))invalid=true;
+         stats.listed+=found.length;
+         found.forEach(put);
+       }
+     }
+     if(n===c.turn)break;
+   }
+   stats.conflict=+(invalid||ids.size>1);
+   return !invalid&&ids.size===1?ids.values().next().value:'';
+ }
+ // Find the newest complete RUN after our cursor, even with ordinary turns below it.
+ function source(info={}){
+   const stop=code=>{info.reason=code;return null};
+   const entries=latest().entries;
+   const marker=entries.findIndex(e=>A.idOf(e)===state.seen);
+   const first=entries.findIndex(e=>A.idOf(e)===state.firstUid);
+   // In 64 the cursor can be the posted result. Its answer is still new.
+   const start=marker>=0?marker+(K.validId(state.base)?0:1):first>=0?first:entries.length-1;
+   if(start<0||start>=entries.length)return null;
+   const nodes=document.querySelectorAll('[data-markdown-copy="code-block"],[id="code-block-viewer"],pre,.cm-content');
+   const searched=new Set();
+   for(let i=nodes.length-1;i>=0;i--){
+     const n=nodes[i];
+     const root=n.closest('[data-markdown-copy="code-block"]')||n.closest('[id="code-block-viewer"]')||n.closest('pre')||n;
+     if(searched.has(root))continue;
+     searched.add(root);
+     if(!A.after(entries[start].message,root))continue;
+     const assistant=root.closest('[data-message-author-role="assistant"],[data-turn="assistant"],[data-conversation-role="assistant"],[data-chatgpt-search-unit-key$=":assistant"]');
+     if(!assistant||!A.visible(root)||root.closest('[data-message-author-role="user"],[data-turn="user"],[data-markdown-text-style="user-message"]')||
+        root.querySelector('.cm-gap,.cm-virtualGap,.cm-foldPlaceholder,[aria-busy="true"],[data-truncated="true"]'))continue;
+     const lines=root.querySelectorAll('.cm-line');
+     const text=(lines.length?Array.from(lines,n=>n.textContent).join('\n'):chatgpt_extractCodeText(root)).replace(/\r\n?/g,'\n').trim();
+     const parsed=K.parse(text);
+     if(!parsed)continue;
+     const user=entries.findLast(e=>A.after(e.message,root)),uid=A.idOf(user);
+     if(!uid)return stop('NO_USER_ID');
+     const turn=assistant.closest('[data-turn-key],[data-testid^="conversation-turn-"],article')||assistant;
+     const aid=answer46({assistant,turn},root,uid);
+     if(!aid)return stop('NO_ANSWER_ID');
+     if(aid===state.base)return stop('ALREADY_HANDLED');
+     return {uid,aid,text,parsed};
+   }
+   return null;
+ }
+
+ const clean=()=>{
+    const f=ctbReadAutoReturnInputState(url());
+    return f.state==='ready'&&!ctbAutoReturnText(f.input)&&!String(f.input.value||'');
+ };
+ // An unset preference is distinct from a stored OFF. Only the worker may
+ // create a room's default. It never replaces a preference, job or hold.
+ let draftOn=true,intent=null,first=null,baseline=null,installing=false,launch=false;
+ let lastPath='',legacyBusy49=()=>false;
+ const draftPage=()=>/^https:\/\/chatgpt\.com\/(?:g\/[^/?#]+\/?)?$/.test(url())&&
+   !new URL(location.href).searchParams.has('temporary-chat');
+ const placeholder=key=>({room:key,on:true,unset:true});
+ const readText49=n=>chatgpt_normalizeComposerText(n||'');
+ function watchSubmit49(e){
+   if(!e.isTrusted||SITE!=='chatgpt'||!draftPage()||window!==window.top)return;
+   try{
+     const input=chatgpt_getInputEl();
+     if(!input||latest()?.entries?.length)return;
+     const target=e.target;
+     if(e.type==='keydown'){
+       if(e.key!=='Enter'||e.shiftKey||e.altKey||e.isComposing||e.repeat||!input.contains(target))return;
+     }else if(e.type==='click'){
+       const button=chatgpt_getReadySendButton(input);
+       if(!button||!button.contains(target))return;
+     }else if(e.type!=='submit'||target!==input.closest('form'))return;
+     const text=readText49(ctbAutoReturnText(input)||input.value);
+     if(!text.trim()||text.length>120000)return;
+     // Compare locally. Neither the question nor its fingerprint is sent.
+     intent={until:Date.now()+45000,on:draftOn,hash:A.hash(text).catch(()=>'')};
+   }catch{}
+ }
+ async function matchesFirst49(e,proof){
+   if(!proof||proof.until<Date.now()||!e?.turn)return false;
+   const expected=await proof.hash;
+   if(!expected)return false;
+   const selector='[data-markdown-text-style="user-message"],[data-testid="user-message"],.whitespace-pre-wrap';
+   const list=Array.from(e.turn.querySelectorAll(selector)).filter(n=>!n.closest('[hidden],[aria-hidden="true"],[inert]'));
+   const parts=list.filter(n=>!list.some(p=>p!==n&&p.contains(n)));
+   if(parts.length>1)return false;
+   const body=parts[0]||e.message;
+   if(!body||!e.turn.contains(body))return false;
+   for(const value of [body.textContent,body.innerText]){
+     if(typeof value==='string'&&value.length<=120000&&await A.hash(readText49(value))===expected)return true;
+   }
+   return false;
+ }
+ function draw(){
+   if(!box)return;
+   const blank=draftPage();
+   box.hidden=!room()&&!blank;
+   control.checked=blank?draftOn:!!current();
+   control.disabled=pending||installing||(!blank&&(!room()||!state));
+   caption.textContent=error||(blank?(draftOn?'새 대화 · 자동 켜짐':'새 대화 · 꺼짐'):
+     current()?(state.unset?'이전 글 확인 중':(state.project||'새 요청 대기')+' · '+(state.status||'준비')):'');
+   caption.title=caption.textContent;
+ }
+ async function refresh(){
+   const key=room(),v=++version;
+   const changed=lastPath!==url();
+   if(changed){
+     first=key&&intent&&intent.until>=Date.now()?intent:null;intent=null;
+     if(!key)draftOn=true;
+     lastPath=url();
+   }
+   activeRoom=key;state=null;error='';baseline=null;draw();
+   if(!key)return;
+   try{
+     const name=K.key(key),item=await chrome.storage.local.get(name);
+     if(v===version&&key===room()){
+       state=item[name]===undefined?placeholder(key):item[name];
+       if(!state?.unset)first=null;
+     }
+   }catch{error='연결 확인 필요'}
+   draw();
+ }
+ // Only move this conversation. The scan is still responsible for deciding
+ // whether a complete RUN exists, including when scrolling is not possible.
+ let streaming68='', waiting68='';
+ const followed68=new Set();
+ function follow68(finished){
+   try{
+     const entry=latest()?.last,uid=A.idOf(entry);
+     const epoch=state.epoch;
+     // The first scan of a newly enabled conversation must not jump to old history.
+     if(!finished&&(!uid||uid===state.seen))return false;
+     const key=epoch+':'+(uid||state.base||'');
+     if(followed68.has(key))return false;
+     // A scan can run between a user post and the start of the answer.
+     // Do not consume its one jump. If no answer node mounts at all, the
+     // next normal poll still works in a throttled, virtualized tab.
+     if(!finished&&waiting68!==key){
+       const replies=document.querySelectorAll('[data-message-author-role="assistant"],[data-turn="assistant"],[data-conversation-role="assistant"],[data-chatgpt-search-unit-key$=":assistant"]');
+       if(!replies.length||!A.after(entry.message,replies[replies.length-1])){
+         waiting68=key;return false;
+       }
+     }
+     const main=document.querySelector('main');
+     let el=entry?.turn?.parentElement||main;
+     if(!el)return false;
+     // Start outside the message, so neither a code editor nor the sidebar moves.
+     while(el&&el!==document.body&&el!==document.documentElement){
+       if(el.clientHeight>0&&el.scrollHeight>el.clientHeight&&
+          /^(auto|scroll|overlay)$/.test(getComputedStyle(el).overflowY))break;
+       el=el.parentElement;
+     }
+     if(!el||el===document.body||el===document.documentElement)el=document.scrollingElement;
+     if(!el)return false;
+     if(followed68.size>=128)followed68.delete(followed68.values().next().value);
+     followed68.add(key);
+     if(el.scrollHeight-el.clientHeight-el.scrollTop<=1)return false;
+     el.scrollTo({top:el.scrollHeight,behavior:'instant'});
+     return true;
+   }catch{return false}
+ }
+ function watchEnd68(){
+   if(!current()||state.unset||pending||state.hold||window.top!==window){
+     streaming68='';return;
+   }
+   if(chatgpt_isStreaming()){streaming68=state.epoch;return}
+   if(streaming68===state.epoch){
+     streaming68='';
+     follow68(true);
+   }
+ }
+
+ async function defaults49(){
+   if(lastPath!==url()||activeRoom!==room()){await refresh();return}
+   watchEnd68();
+   const key=room(),v=version;
+   if(!key||pending||installing||!state?.unset||window!==window.top)return;
+   if(document.readyState!=='complete'||legacyBusy49()||ctbChainWatcher.active||ctbChainWatcher.sending){
+     baseline=null;return;
+   }
+   const snap=latest(),uid=A.idOf(snap?.last);
+   if(!uid||!snap?.last?.key||!snap.last.turn.isConnected||!chatgpt_getInputEl()){baseline=null;return}
+   if(!baseline||baseline.uid!==uid||baseline.count!==snap.entries.length||baseline.node!==snap.last.turn){
+     baseline={uid,count:snap.entries.length,node:snap.last.turn,at:Date.now()};return;
+   }
+   if(Date.now()-baseline.at<1800)return;
+   installing=true;draw();
+   try{
+     const proof=first;
+     const fresh=snap.entries.length===1&&await matchesFirst49(snap.last,proof);
+     if(!fresh&&chatgpt_isStreaming()){baseline=null;return}
+     const now=latest();
+     if(v!==version||key!==room()||!state?.unset||A.idOf(now?.last)!==uid||
+         now.last.turn!==snap.last.turn||now.entries.length!==snap.entries.length)return;
+     const on=proof?.on!==false;
+     const r=await chrome.runtime.sendMessage({action:'directDefault49',room:key,uid,on,first:!!fresh&&on});
+     if(v!==version||key!==room())return;
+     if(r?.ok||r?.existing)await refresh();
+     else{baseline=null;error='탭 중복·전송 상태 확인'}
+   }catch{if(v===version){baseline=null;error='연결 확인 필요'}}
+   finally{installing=false;draw()}
+ }
+ function bindDefaults49(legacyBusy){
+   legacyBusy49=legacyBusy;
+   if(launch)return;
+   launch=true;
+   for(const ev of ['keydown','click','submit'])document.addEventListener(ev,watchSubmit49,true);
+   document.addEventListener('pointerdown',e=>{
+     if(e.isTrusted&&intent&&draftPage()&&e.target?.closest?.('a[href]'))intent=null;
+   },true);
+   chrome.storage.onChanged.addListener((changes,area)=>{
+     const key=room(),name=K.key(key);
+     if(!key||area!=='local'||!changes[name])return;
+     const next=changes[name].newValue;
+     version++;activeRoom=key;lastPath=url();first=null;baseline=null;
+     state=next===undefined?placeholder(key):next;error='';draw();
+   });
+   setInterval(()=>{void defaults49().catch(()=>{baseline=null})},700);
+ }
+
+ function mount(panel,legacyBusy){
+   if(SITE!=='chatgpt'||!panel||box?.isConnected||window!==window.top)return;
+   box=document.createElement('div');box.id='ctb-direct44';
+   box.style.cssText='font-size:11px;color:inherit;padding:4px 0;line-height:1.4';
+   label=document.createElement('label');label.style.cssText='display:flex;align-items:center;gap:5px;cursor:pointer';
+   control=document.createElement('input');control.type='checkbox';
+   control.style.cssText='appearance:auto;display:inline;position:static;width:13px;height:13px;accent-color:#13a57c';
+   label.append(control,'VM 직접 자동화');
+   caption=document.createElement('div');caption.style.cssText='font-size:10px;overflow-wrap:anywhere;max-width:195px';
+   box.append(label,caption);panel.querySelector('#ctb-ai-auto-return-label').after(box);
+   control.addEventListener('change',async e=>{
+     const key=room(),on=control.checked;
+     if(!e.isTrusted||pending||installing){draw();return}
+     if(!key&&draftPage()){draftOn=on;if(intent)intent.on=on;draw();return}
+     if(activeRoom!==key||!key||!state){draw();return}
+     const epoch=state.epoch;
+     pending=true;error='';draw();
+     try{
+       const uid=A.idOf(latest()?.last);
+       if(on&&(!uid||legacyBusy()||ctbChainWatcher.active||ctbChainWatcher.sending||!clean()||chatgpt_isStreaming()))throw Error('NOT_IDLE');
+       if(!on)state={on:false};
+       const r=await chrome.runtime.sendMessage({action:'directToggle44',on,room:key,epoch,uid});
+       if(!r?.ok)throw Error('BUSY');
+       await refresh();
+     }catch{await refresh();error='탭 중복·전송 상태 확인'}
+     finally{pending=false;draw()}
+   });
+   bindDefaults49(legacyBusy);
+   void refresh();
+ }
+ function idle(epoch){
+   return !!current()&&!state.unset&&!pending&&!state.hold&&state.epoch===epoch&&!ctbChainWatcher.active&&
+     !ctbChainWatcher.sending&&!chatgpt_isStreaming()&&window.top===window;
+ }
+ async function scan(m,info){
+   if(!idle(m.epoch)||m.room!==room())return null;
+   // Inactive tabs may miss a short response. Fall back on the next automatic
+   // scan only. Status, registration checks and the reply path never scroll.
+   if(m.op==='scan'&&follow68(false)){
+     await new Promise(resolve=>setTimeout(resolve,250));
+     if(!idle(m.epoch)||m.room!==room()||Date.now()>m.until)return null;
+   }
+   const a=source(info);if(!a)return null;
+   // The VM resolves the original text against its registry, then binds the
+   // selected project back to this exact room, answer, epoch and SHA-256.
+   const project=m.b?.project||state.pending?.project||state.project||'unassigned';
+   const b={room:room(),uid:a.uid,aid:a.aid,epoch:m.epoch,project,stage:a.parsed.stage,hash:await A.hash(a.text)};
+   if(!idle(m.epoch)||!K.eligible(state,b))return null;
+   return {b,source:a};
+ }
+
+ // After registration the worker owns the job-to-room binding. Only snapshot
+ // the current tail to identify the new receipt, regardless of intervening chat.
+ let acknowledged55='';
+ function checkNotice55(m){
+   if(!current()||state.hold||pending||!K.job(state.job)||state.job===acknowledged55||
+      state.epoch!==m.epoch||m.room!==room()||!K.equal(state.pending,m.b))return false;
+   if(!acknowledgePro55(document))return false;
+   acknowledged55=state.job;
+   return true;
+ }
+ function replyTarget54(m){
+   if(m.op==='check'&&checkNotice55(m))return null;
+   if(!idle(m.epoch)||m.room!==room()||!K.job(state.job)||
+      !K.equal(state.pending,m.b)||!clean())return null;
+   if(m.op==='post'&&(state.job!==m.job||state.claim!==m.digest))return null;
+   const prev=latest();
+   return {b:state.pending,source:{prev}};
+ }
+
+ async function deliver(m,x){
+   const b=x.b,expected=m.text,orig=url(),input=chatgpt_getInputEl();
+   if(!K.equal(b,m.b)||!K.report(expected)||
+      !K.job(m.job)||await A.hash(expected)!==m.digest||!idle(b.epoch)||!clean()||
+      state.job!==m.job||!K.equal(state.pending,b)||state.claim!==m.digest)return {code:'GUARD_HOLD'};
+   let touched=false;
+   const watch=e=>{if(e.isTrusted&&input.contains(e.target))touched=true};
+   const events=['beforeinput','input','paste','compositionstart','drop'];
+   const guard=()=>{
+     if(touched||!idle(b.epoch)||Date.now()>m.until||url()!==orig||state.claim!==m.digest||state.job!==m.job||
+        !K.equal(state.pending,b)||chatgpt_getInputEl()!==input)return false;
+     const at=chatgpt_getAttachmentState(input);
+     return !at.busy&&!at.count;
+   };
+   const pasted63=()=>{for(const type of events)document.addEventListener(type,watch,true)};
+   const notice55=setInterval(()=>{
+     if(!touched&&Date.now()<m.until&&url()===orig&&state?.job===m.job&&state?.claim===m.digest)checkNotice55(m);
+   },400);
+   try{
+     const verifyTab44=async()=>{
+       const r=await chrome.runtime.sendMessage({action:'directFinal44',job:m.job,b,digest:m.digest});
+       return r?.ok===true&&guard();
+     };
+     const receipt=await chatgpt_pasteInput(expected,true,orig,{
+       autoReturn:true,guard44:guard,verifyTab44,pasted63,until63:m.until,notice63:()=>checkNotice55(m)
+     });
+     if(!receipt?.ok||!receipt.sent)return {code:touched?'USER_EDIT':receipt?.code||'INPUT_NOT_READY'};
+     // A click consumes this attempt. Observe a new
+     // user turn in this conversation once, without comparing rendered text.
+     for(let i=0;i<48;i++){
+       if(!current()||state.epoch!==b.epoch||url()!==orig)return {code:'CHANGED'};
+       const posted=ctbFindNewGptUserTurn(x.source.prev,latest());
+       if(posted)return {code:'OBSERVED',uid:A.idOf(posted)};
+       await sleep(250);
+     }
+     return {code:'NO_NEW_TURN'};
+   }finally{clearInterval(notice55);for(const type of events)document.removeEventListener(type,watch,true)}
+ }
+ if(SITE==='chatgpt'&&window===window.top)chrome.runtime.onMessage.addListener((m,s,send)=>{
+    if(m?.action!=='directTab44'||s.id!==chrome.runtime.id||s.tab)return;
+    (async()=>{
+      if(!Number.isSafeInteger(m.until)||m.until<Date.now()||m.until>Date.now()+55000)return {code:'EXPIRED'};
+      const returning=m.op==='post'||(m.op==='check'&&state?.job);
+      const info={};
+      const x=returning?replyTarget54(m):await scan(m,info);
+      if(m.op==='inspect60')return {code:x?'NEW_RUN':info.reason||(chatgpt_isStreaming()?'STREAMING':'NO_RUN')};
+      if(!x||m.b&&!K.equal(x.b,m.b))return {code:'WAIT'};
+      if(m.op==='scan')return {code:'FOUND',b:x.b,raw:x.source.text};
+      if(m.op==='check')return {code:'READY',b:x.b};
+      if(m.op==='post')return deliver(m,x);
+      return {code:'WAIT'};
+    })().then(send,()=>send({code:'TAB_ERROR'}));return true;
+ });
+ // 011-50. No title or composer contents in the close check.
+ if(SITE==='chatgpt'&&window===window.top){
+   const page=crypto.randomUUID(),side=sidebarReader50(document,window,K);
+   let touch=0;
+   for(const n of ['input','keydown','pointerdown','paste','drop','compositionstart'])document.addEventListener(n,e=>{if(e.isTrusted)touch=Date.now()},true);
+   const quiet=()=>!pending&&!installing&&!legacyBusy49()&&!ctbChainWatcher.active&&!ctbChainWatcher.sending&&
+     !state?.hold&&!state?.job&&!state?.pending&&!state?.claim&&!state?.unset&&
+     !document.querySelector('[role="dialog"][aria-modal="true"],dialog[open],[role="menu"]')&&
+     !chatgpt_isStreaming()&&clean()&&Date.now()-touch>1500;
+   chrome.runtime.onMessage.addListener((m,s,send)=>{
+     if(m?.action!=='rooms50'||s.id!==chrome.runtime.id||s.tab)return;
+     (async()=>{
+       const here=location.href;
+       if(here!==m.url||!Number.isSafeInteger(m.until)||m.until<Date.now()||m.until>Date.now()+6000)return {code:'CHANGED'};
+       if(m.act==='stamp')return {code:'OK',page};
+       if(m.act==='refreshGuard64'){
+         if(m.page!==page||pending||installing||state?.job||state?.pending||state?.claim||
+           ctbChainWatcher.sending||chatgpt_isStreaming()||!clean())return {code:'BLOCKED'};
+         return {code:'SAFE',page};
+       }
+       if(m.act==='guard'){
+         if(m.page!==page||!quiet()||room()&&(!state||state.room!==room()||activeRoom!==room())||!room()&&!draftPage())return {code:'BLOCKED'};
+         const a=current()&&source();
+         if(a)return {code:'BLOCKED'};
+         if(!quiet()||location.href!==here||Date.now()>=m.until)return {code:'BLOCKED'};
+         return {code:'SAFE',page};
+       }
+       if(!['home','find','deeper'].includes(m.act))return {code:'STALE'};
+       const result=await side.read(m,quiet);
+       if(location.href!==here||Date.now()>m.until)return {code:'CHANGED'};
+       return result;
+     })().then(send,()=>send({code:'BLOCKED'}));return true;
+   });
+ }
+
+ const mode49=()=>draftPage()?(draftOn?'NEW_ON':'NEW_OFF'):
+    (!room()?'OUTSIDE':activeRoom!==room()||!state?'LOADING':state.unset?'INITIALIZING':
+     !state.on?'OFF':state.hold?'HOLD':state.job||state.pending?'IN_PROGRESS':'ON');
+ return {mount,blocked,mode49};
+})();
+
 function injectAIWidget() {
   if (document.getElementById('ctb-ai-panel')) return;
 
@@ -12469,6 +13007,7 @@ function injectAIWidget() {
   const btn1 = panel.querySelector('#ctb-ai-btn1');
   const autoCheck = panel.querySelector('#ctb-ai-autosend');
   const autoReturnCheck = panel.querySelector('#ctb-ai-auto-return');
+  direct44.mount(panel,()=>!!(telegramSendQueued||telegramSendQueueSending||currentAutoReturnRoute));
   const autoReturnLabel = panel.querySelector('#ctb-ai-auto-return-label');
   const autoReturnCancelButton = panel.querySelector(
     '#ctb-ai-auto-return-cancel'
@@ -13584,6 +14123,10 @@ function injectAIWidget() {
   }
 
   function sendAiResponseToTelegram(options) {
+    if(direct44.blocked()){
+      if(options?.initialRun)initialAutoBusy=false;
+      setStatus('VM 직접 자동화 사용 중','err');return;
+    }
     const opts = options || {};
     const initialRun = opts.initialRun || null;
 
@@ -13597,7 +14140,7 @@ function injectAIWidget() {
 
     if (!sourceAi) {
       if (initialRun) {
-        initialAutoBusy = false;
+        note12('원본',initialRun.conversationUrl);initialAutoBusy = false;
       }
       setStatus('❌ 선택한 AI 탭을 찾을 수 없습니다.', 'err');
       return;
@@ -13675,7 +14218,7 @@ function injectAIWidget() {
                 '응답 불명확'
               );
 
-            ctbInitialAutoLastFailure = {message};
+            note12(runtimeError?'연결':message,initialRun.conversationUrl);ctbInitialAutoLastFailure = {message};
             ctbInitialAutoDiagnostic = message;
           } else {
             ctbInitialAutoDiagnostic = '자동전송 완료';
@@ -13787,6 +14330,7 @@ function injectAIWidget() {
   btn1.addEventListener(
     'click',
     function() {
+      if(direct44.blocked()){setStatus('VM 직접 자동화 사용 중','err');return;}
       if (ctbInitialButtonRequest) {
         const request = ctbInitialButtonRequest;
 
@@ -13961,7 +14505,7 @@ function injectAIWidget() {
             'delivering',
             'awaiting_gpt',
             'chain_dispatching'
-          ].includes(route?.status)
+          ].includes(route?.status) && (streaming || statusEl.textContent !== '⏳ 작성 중...')
         ) {
           return;
         }
@@ -14012,7 +14556,7 @@ function injectAIWidget() {
 
     if (rawStreaming) {
       _streamingFalseSince = 0;
-    } else if (_prevStreaming === true) {
+    } else if (_prevStreaming === true && (SITE !== 'chatgpt' || telegramSendQueued)) {
       if (!_streamingFalseSince) {
         _streamingFalseSince = now;
         return;
@@ -14189,6 +14733,7 @@ function injectAIWidget() {
   }
 
   async function ctbCheckInitialAutoRun(streaming) {
+    if(direct44.blocked()){initialAutoCandidate=null;return;}
     const config = initialAutoConfig;
 
     if (
@@ -14330,7 +14875,7 @@ function injectAIWidget() {
       ...baseline(),
       sawStreaming: false
     })) {
-      ctbInitialAutoDiagnostic = '감지 기준 저장 실패';
+      note12('저장');ctbInitialAutoDiagnostic = '감지 기준 저장 실패';
       return;
     }
 
@@ -14760,10 +15305,23 @@ function injectAIWidget() {
 
       if (SITE === 'chatgpt') {
         ctbRetryGptTabInitialization();
-        ctbCheckInitialAutoRun(localStreaming)
-          .catch(function() {});
+        ctbCheckInitialAutoRun(localStreaming).catch(()=>note12('스캔'));
         ctbCheckGptRefresh().catch(function() {});
         try {
+
+try{
+ const p=location.pathname,k=telegram_cacheHashText(p)
+ const t=document.title,b=t.replace(/ \[AI-TG 감지 (?:ON|OFF|탭OFF|대기|미확인) · 자동갱신 [-0-9 :]+ · 최근오류 [가-힣A-Za-z-]+\]$/,'')
+ let v=b
+ if(b&&/\/c\/[\w-]+\/?$/.test(p)){
+ const a=!initialAutoConfig?'미확인':!initialAutoConfig.enabled?'OFF':!(initialAutoConfig.epoch&&ctbGptTabSettingsReady&&ctbPanelSenderTabId>0)?'대기':autoCheck.checked&&autoReturnCheck.checked?'ON':'탭OFF'
+ const e=errors12[Number(sessionStorage.getItem('tg12e'+k)??-1)]??'-'
+ const r=Number(sessionStorage['tg12r'+k])
+ const d=r>1e12&&r<5e12?new Date(r+32400000).toISOString().slice(5,16).replace('T',' '):'-'
+ v+=' [AI-TG 감지 '+a+' · 자동갱신 '+d+' · 최근오류 '+e+']'
+ }
+ if(chrome.runtime.id&&v!==t)document.title=v
+}catch{}
           ctbRenderAutomationInfo(localStreaming);
         } catch {}
       }
@@ -15580,6 +16138,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         attempted:!!ctbChainWatcher.lastAttemptText,
         startedAt:ctbChainWatcher.startedAt
       } : null,
+      direct49:SITE==='chatgpt'?direct44.mode49():null,
       scan:ctbDiagScan,
       confirmation:ctbDiagConfirmation,
       lastConfirmationFailure:(()=>{
@@ -16582,6 +17141,14 @@ function toggleOtherWidget() {
 if (SITE === 'telegram' || SITE) {
   const onReady = () => {
     console.log("[Bridge] SITE=", SITE, "readyState=", document.readyState, "body=", !!document.body);
+
+if(SITE==='chatgpt')try{
+ const r=ctbDiagRead().reverse().find(x=>x.kind==='refresh')?.at
+ const d=performance.timeOrigin-r
+ const nav=performance.getEntriesByType('navigation')[0]
+ if(d>=0&&d<10000&&nav?.type==='reload'&&new URL(nav.name).pathname===location.pathname)
+ sessionStorage['tg12r'+telegram_cacheHashText(location.pathname)]=performance.timeOrigin
+}catch{}
     injectAIWidget();
     injectTGWidget();
     injectTokenCounter();

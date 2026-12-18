@@ -147,8 +147,7 @@ async function resolveAiSourceTab(request, senderTabId) {
       const titleMatches =
         urlMatches.filter(function(tab) {
           return (
-            String(tab.title || '').trim() ===
-            sourceAiTitle
+            String(tab.title || '').trim().replace(/ \[AI-TG 감지 (?:ON|OFF|탭OFF|대기|미확인) · 자동갱신 [-0-9 :]+ · 최근오류 [가-힣A-Za-z-]+\]$/,'') === sourceAiTitle.replace(/ \[AI-TG 감지 (?:ON|OFF|탭OFF|대기|미확인) · 자동갱신 [-0-9 :]+ · 최근오류 [가-힣A-Za-z-]+\]$/,'')
           );
         });
 
@@ -4637,6 +4636,7 @@ async function handleAiToTelegramImpl(
 
       if (returnRoute) {
         returnRoute.telegramChatKey = connection.chatKey;
+
         returnRoute.legacyStageHints =
           connection.legacyStageHints || {};
         returnRoute.legacyJobHints =

@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "AI ↔ Telegram Bridge",
   "version": "5.0",
-  "version_name": "5.0 (088-4-test)",
+  "version_name": "5.0 (088-4-71-test)",
   "description": "Claude, ChatGPT, Gemini ↔ Telegram 연동. 플로팅 패널 + 토큰 카운터.",
   "permissions": [
     "scripting",
@@ -31,7 +31,7 @@
     }
   },
   "background": {
-    "service_worker": "background.js"
+    "service_worker": "ai-tg-local-worker.js"
   },
   "content_scripts": [
     {
