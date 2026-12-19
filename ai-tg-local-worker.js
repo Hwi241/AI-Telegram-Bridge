@@ -3,7 +3,7 @@
   'use strict';
   const ids = chrome.runtime.getManifest().externally_connectable?.ids;
   const controller = Array.isArray(ids) && ids.length === 1 && /^[a-p]{32}$/.test(ids[0]) ? ids[0] : null;
-  const release='8d09344efded78994bd43ec7677b85662e143782efaf5a5256a5d42793b6346c', boot=crypto.randomUUID();
+  const release='ae128508163e50eaee30e6546673feb04c8d2f9745d7b9657e8f3353a373a9d7', boot=crypto.randomUUID();
   const active = new Set(['sending','awaiting_job','awaiting_result','collecting_result',
     'delivering','awaiting_gpt','chain_dispatching']);
   let healthy=false, reloading=false;
@@ -509,15 +509,19 @@ function makeRooms50({chrome,K,locked,uuid=()=>crypto.randomUUID(),now=Date.now}
       return {code:names.every(k=>now[k]?.enabled===false)?'BOTH_OFF':'CHECK_PREFS'};
     }
 
-    async function check60({op,room}){
-      if(room===undefined){
+    async function check60({op,room,tab}){
+      if(tab!==undefined){
+        const target=(await all()).find(t=>t.id===tab);
+        if(!target||room!==undefined&&room!==chat(target))return hold();
+        room=chat(target);
+      }else if(room===undefined){
         const tabs=await all();
         if(tabs.length!==1)return hold();
         room=chat(tabs[0]);
       }
       if(!K.validId(room))return hold();
       const t=await find(room),s=await read(K.key(room));
-      if(!t||!s?.on||s.hold||s.room!==room)return hold();
+      if(!t||(tab!==undefined&&t.id!==tab)||!s?.on||s.hold||s.room!==room)return hold();
       if(sending||s.claim||s.pending||s.job)return {code:'IN_PROGRESS'};
       if(op==='inspect60'){
         const r=await tabCall(t,op,s);

@@ -6,7 +6,7 @@ window.__AI_TELEGRAM_BRIDGE_CONTENT_LOADED__ = true;
 
 // content.js v5.0
 // Claude, ChatGPT, Gemini, Telegram 범용 지원
-const CTB_RUNTIME_BUILD = '088-4-71-test';
+const CTB_RUNTIME_BUILD = '088-4-73-test';
 const ctbTelegramRefreshDocumentId =
   Math.random().toString(36).slice(2) +
   Date.now().toString(36);
@@ -12158,9 +12158,49 @@ const direct44=(()=>{
    return !invalid&&ids.size===1?ids.values().next().value:'';
  }
  // Find the newest complete RUN after our cursor, even with ordinary turns below it.
+ // VM scans drive this per-tab clock. A reload advances the next check, not the last activity.
+ const fast73=5*60*1000, hour73=60*60*1000;
+ let active73=0, due73=0, user73='';
+ const key73=()=> 'ctb.idle73.'+room();
+ function activity72(){
+   active73=Date.now();
+   due73=active73+fast73;
+ }
+ function resume73(){
+   activity72();
+   user73='';
+   if(!room())return;
+   try{
+     const key=key73(),raw=sessionStorage.getItem(key);
+     if(!raw)return;
+     sessionStorage.removeItem(key);
+     const {last,next,uid}=JSON.parse(raw);
+     if(Number.isSafeInteger(last)&&Number.isSafeInteger(next)&&last<=Date.now()&&
+        next>last&&next<=Date.now()+hour73&&typeof uid==='string'){
+       active73=last;due73=next;user73=uid;
+     }
+   }catch{}
+ }
+ function idleRefresh72(m,info){
+   const now=Date.now();
+   if(info.uid&&info.uid!==user73){
+     if(user73)activity72();
+     user73=info.uid;
+   }
+   if(now<due73||!idle(m.epoch)||room()!==m.room||now>=m.until)return;
+   if(state.pending||state.job||state.claim||installing||legacyBusy49()||
+      (info.reason&&info.reason!=='ALREADY_HANDLED')||!clean()||
+      document.querySelector('[role="dialog"][aria-modal="true"],dialog[open],[role="menu"]'))return;
+   due73=now+(now-active73<hour73?fast73:hour73);
+   try{
+     sessionStorage.setItem(key73(),JSON.stringify({last:active73,next:due73,uid:user73}));
+   }catch{return}
+   location.reload();
+ }
  function source(info={}){
    const stop=code=>{info.reason=code;return null};
    const entries=latest().entries;
+   info.uid=A.idOf(entries.at(-1))||'';
    const marker=entries.findIndex(e=>A.idOf(e)===state.seen);
    const first=entries.findIndex(e=>A.idOf(e)===state.firstUid);
    // In 64 the cursor can be the posted result. Its answer is still new.
@@ -12251,6 +12291,7 @@ const direct44=(()=>{
    const key=room(),v=++version;
    const changed=lastPath!==url();
    if(changed){
+     resume73();
      first=key&&intent&&intent.until>=Date.now()?intent:null;intent=null;
      if(!key)draftOn=true;
      lastPath=url();
@@ -12309,10 +12350,10 @@ const direct44=(()=>{
    if(!current()||state.unset||pending||state.hold||window.top!==window){
      streaming68='';return;
    }
-   if(chatgpt_isStreaming()){streaming68=state.epoch;return}
+   if(chatgpt_isStreaming()){activity72();streaming68=state.epoch;return}
    if(streaming68===state.epoch){
      streaming68='';
-     follow68(true);
+     activity72();follow68(true);
    }
  }
 
@@ -12357,6 +12398,7 @@ const direct44=(()=>{
    chrome.storage.onChanged.addListener((changes,area)=>{
      const key=room(),name=K.key(key);
      if(!key||area!=='local'||!changes[name])return;
+     activity72();
      const next=changes[name].newValue;
      version++;activeRoom=key;lastPath=url();first=null;baseline=null;
      state=next===undefined?placeholder(key):next;error='';draw();
@@ -12399,14 +12441,22 @@ const direct44=(()=>{
      !ctbChainWatcher.sending&&!chatgpt_isStreaming()&&window.top===window;
  }
  async function scan(m,info){
-   if(!idle(m.epoch)||m.room!==room())return null;
+   if(!idle(m.epoch)||m.room!==room()){
+     if(m.op==='scan'&&current()&&!state.unset&&chatgpt_isStreaming())activity72();
+     return null;
+   }
    // Inactive tabs may miss a short response. Fall back on the next automatic
    // scan only. Status, registration checks and the reply path never scroll.
    if(m.op==='scan'&&follow68(false)){
      await new Promise(resolve=>setTimeout(resolve,250));
      if(!idle(m.epoch)||m.room!==room()||Date.now()>m.until)return null;
    }
-   const a=source(info);if(!a)return null;
+   const a=source(info);
+   if(m.op==='scan'){
+     if(a)activity72();
+     else idleRefresh72(m,info);
+   }
+   if(!a)return null;
    // The VM resolves the original text against its registry, then binds the
    // selected project back to this exact room, answer, epoch and SHA-256.
    const project=m.b?.project||state.pending?.project||state.project||'unassigned';
@@ -12491,7 +12541,7 @@ const direct44=(()=>{
  if(SITE==='chatgpt'&&window===window.top){
    const page=crypto.randomUUID(),side=sidebarReader50(document,window,K);
    let touch=0;
-   for(const n of ['input','keydown','pointerdown','paste','drop','compositionstart'])document.addEventListener(n,e=>{if(e.isTrusted)touch=Date.now()},true);
+   for(const n of ['input','keydown','pointerdown','paste','drop','compositionstart'])document.addEventListener(n,e=>{if(e.isTrusted){touch=Date.now();activity72()}},true);
    const quiet=()=>!pending&&!installing&&!legacyBusy49()&&!ctbChainWatcher.active&&!ctbChainWatcher.sending&&
      !state?.hold&&!state?.job&&!state?.pending&&!state?.claim&&!state?.unset&&
      !document.querySelector('[role="dialog"][aria-modal="true"],dialog[open],[role="menu"]')&&
