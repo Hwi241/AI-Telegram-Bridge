@@ -3,7 +3,7 @@
   'use strict';
   const ids = chrome.runtime.getManifest().externally_connectable?.ids;
   const controller = Array.isArray(ids) && ids.length === 1 && /^[a-p]{32}$/.test(ids[0]) ? ids[0] : null;
-  const release='ae128508163e50eaee30e6546673feb04c8d2f9745d7b9657e8f3353a373a9d7', boot=crypto.randomUUID();
+  const release='283050b659920fa7257a56afd3d47b954cc5ba2f03ebb22508675dacc54b1939', boot=crypto.randomUUID();
   const active = new Set(['sending','awaiting_job','awaiting_result','collecting_result',
     'delivering','awaiting_gpt','chain_dispatching']);
   let healthy=false, reloading=false;
@@ -425,8 +425,8 @@ function makeRooms50({chrome,K,locked,uuid=()=>crypto.randomUUID(),now=Date.now}
     const find=async room=>(await all()).find(t=>chat(t)===room);
     const tabCall=(t,op,s,extra={})=>Promise.race([
       chrome.tabs.sendMessage(t.id,{action:'directTab44',op,epoch:s.epoch,room:s.room,
-        until:Date.now()+(op==='post'?49000:4500),...extra},{frameId:0}).catch(hold),
-      new Promise(resolve=>setTimeout(()=>resolve(hold()),op==='post'?85000:2100))
+        until:Date.now()+(op==='post'?195000:4500),...extra},{frameId:0}).catch(hold),
+      new Promise(resolve=>setTimeout(()=>resolve(hold()),op==='post'?215000:2100))
     ]);
     chrome.runtime.onMessage.addListener((m,s,reply)=>{
       if(m?.action==='directFinal44'){
@@ -667,6 +667,16 @@ function chatgpt_getComposerForm(input) {
         if(!obj||obj.digest!==m.digest||obj.parts.length!==m.i||Date.now()-obj.t>90000)return hold();
         obj.parts.push(m.data);await session.set({[k]:obj});
         return {code:'PART'};
+      }
+      if(m.op==='trace75'&&K.job(m.job)){
+        const rec=await read('ctb.once44.'+m.job),data=await read('ctb.trace75.'+m.job);
+        const tag=v=>typeof v==='string'&&/^[A-Z_]{1,36}$/.test(v)?v:'NONE';
+        const trace={};
+        if(data)for(const k of 'at stage last result ms bytes length lines hidden focus modal streaming dispatched prevented inputs immediate peak chars firstTextMs files uploading filesSeen button readySeen clicks verify sameRoom sameEditor jobMatch fallback inputMs buttonMs sampleError'.split(' ')){
+          const v=data[k];
+          if(Number.isSafeInteger(v)||['stage','last','result','button'].includes(k)&&tag(v)!=='NONE')trace[k]=v;
+        }
+        return {code:'TRACE75',receipt:tag(rec?.code),reason:tag(rec?.reason),trace};
       }
       if(m.op==='receipt'){
         if(!K.job(m.job))return hold();

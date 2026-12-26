@@ -2336,6 +2336,7 @@ async function ctbSyncReturnWatchAlarm() {
   const routes = await ctbReadReturnRoutes();
 
   const active = routes.some(function(route) {
+    if (ctbGptRecoveryPaused(route)) return false;
     return CTB_AUTO_RETURN_WATCH_STATUSES.has(
       route.status
     );
@@ -2361,6 +2362,21 @@ async function ctbSyncReturnWatchAlarm() {
   );
 }
 
+function ctbGptRecoveryMisses(route,result) {
+  const previous=Number(route.gptRecoveryMisses)||0;
+  if (result?.ok===true) return 0;
+  if (
+    result?.error!=='gpt_recovery_anchor_unconfirmed' ||
+    result.countable!==true
+  ) return previous;
+  return Math.min(10,previous+1);
+}
+
+function ctbGptRecoveryPaused(route) {
+  return route?.status==='awaiting_gpt' &&
+    route.phase==='waiting_gpt_response' &&
+    Number(route.gptRecoveryMisses)>=10;
+}
 async function ctbTryRestoreGptChain(route) {
   if (
     route?.status !== 'awaiting_gpt' ||
@@ -2397,11 +2413,28 @@ async function ctbTryRestoreGptChain(route) {
           chainEnabled: route.chainEnabled,
           sourceConversationUrl:
             route.sourceConversationUrl,
+          gptProof:route.gptProof || null,
           recoveryUserKey: route.recoveryUserKey
         }
       }
     );
 
+    const misses=ctbGptRecoveryMisses(route,result);
+    if (misses!==(Number(route.gptRecoveryMisses)||0)) {
+      const current=await ctbReadReturnRoute(route.token);
+      if (
+        current?.status==='awaiting_gpt' &&
+        current.phase==='waiting_gpt_response' &&
+        current.routeId===route.routeId
+      ) {
+        await ctbChangeReturnRoute(route.token,
+['awaiting_gpt'],{gptRecoveryMisses:misses});
+        if (misses===10 || misses===0)
+          ctbTraceBackground('gpt_recovery_state',{
+            sourceTabId:route.sourceTabId,misses
+          });
+      }
+    }
     return result?.ok === true;
   } catch (error) {
     return false;
@@ -2513,7 +2546,8 @@ async function ctbHandleReturnWatchAlarm(
     }
 
     if (route.status === 'awaiting_gpt') {
-      await ctbTryRestoreGptChain(route);
+      if (!ctbGptRecoveryPaused(route))
+        await ctbTryRestoreGptChain(route);
       continue;
     }
 
@@ -2894,6 +2928,14 @@ async function ctbHandleReturnReady(message, sender) {
     candidateCount >= 1 &&
     candidateCount <= 200;
 
+  ctbTraceBackground('report_validation', {
+    route: ctbTraceRoute(route),
+    candidateCount: Number.isSafeInteger(candidateCount) ? candidateCount : null,
+    chars: typeof message.text === 'string' ? message.text.length : 0,
+    beginSeen: message.beginSeen === true,
+    accepted: textValid && (legacyValid || boundedValid),
+  });
+
   if (!textValid || (!legacyValid && !boundedValid)) {
     await ctbChangeReturnRoute(
       route.token,
@@ -2997,6 +3039,12 @@ async function ctbHandleReturnReady(message, sender) {
     }
 
     const sent = result?.ok === true && result?.sent === true;
+    ctbTraceBackground('report_gpt_delivery', {
+      route: ctbTraceRoute(route),
+      sent,
+      attempted: result?.sendAttempted === true,
+      uncertain: result?.uncertain === true,
+    });
 
     await ctbChangeReturnRoute(
       route.token,
@@ -3024,6 +3072,25 @@ async function ctbHandleReturnReady(message, sender) {
           result.recoveryUserKey.length <= 256
             ? result.recoveryUserKey
             : '',
+        gptProof:sent ? {
+          aliases:Array.isArray(result?.gptProof?.aliases)
+            ? result.gptProof.aliases.filter(x =>
+                typeof x === 'string' &&
+                x.length > 0 && x.length <= 256
+              ).slice(0,8) : [],
+          digest:
+  result?.gptProof?.digest == null
+    ? ''
+    : result.gptProof.digest === ''
+      ? ''
+      : (
+        typeof result.gptProof.digest==='string' &&
+        /^[a-f0-9]{64}$/.test(result.gptProof.digest)
+      )
+        ? result.gptProof.digest
+        : 'invalid'
+        } : null,
+        gptRecoveryMisses:0,
         completedAt: Date.now()
       }
     );
@@ -3538,6 +3605,8 @@ async function ctbHandleAutoChainNext(message, sender, jobSlot = null) {
       {
         routeId: route.routeId,
         token: route.token,
+        recoveryUserKey:route.recoveryUserKey,
+        gptProof:route.gptProof ?? null,
         chainCycle: route.chainCycle
       },
       jobSlot
@@ -3803,6 +3872,12 @@ async function ctbRetryStrictNativeCopy(
 const CTB_INITIAL_AUTO_KEY_BG =
   'bridge_initial_auto_run_v1';
 
+function ctbInitialConversationSettingsKey(value) {
+  const url = ctbReturnConversationUrl(value);
+  const match = url.match(/(?:^|\/)c\/([a-zA-Z0-9-]+)$/);
+  return match ? 'bridge_gpt_conversation_settings_' + match[1] : null;
+}
+
 async function ctbHandleInitialAutoRun(message, sender, jobSlot = null) {
   const tab = sender?.tab;
   const url = ctbReturnConversationUrl(tab?.url);
@@ -3822,8 +3897,7 @@ async function ctbHandleInitialAutoRun(message, sender, jobSlot = null) {
     };
   }
 
-  const settingsKey =
-    'bridge_gpt_tab_settings_' + tab.id;
+  const settingsKey = ctbInitialConversationSettingsKey(url);
 
   const stored = await chrome.storage.local.get([
     CTB_INITIAL_AUTO_KEY_BG,
@@ -3837,7 +3911,8 @@ async function ctbHandleInitialAutoRun(message, sender, jobSlot = null) {
     config?.enabled !== true ||
     !config.epoch ||
     config.epoch !== message.epoch ||
-    settings?.autoSend !== true
+    settings?.autoSend !== true ||
+    settings?.autoReturn !== true
   ) {
     return {
       ok: false,
@@ -4100,6 +4175,7 @@ function ctbGetRefreshRoutePermission(routes, tabId, url) {
   if (
     chain &&
     (
+      ctbGptRecoveryPaused(chain) ||
       chain.sourceTabId !== tabId ||
       chain.sourceConversationUrl !== url ||
       chain.phase !== 'waiting_gpt_response' ||
@@ -4259,6 +4335,39 @@ async function handleAiToTelegram(...args) {
   );
 }
 
+async function ctbVerifyChainBeforeTransfer(
+  sourceAiTab,chainContext,jobSlot,expectedText
+) {
+  if (!chainContext) return true;
+  if (!chainContext.recoveryUserKey) return false;
+  if (jobSlot?.kind!=='chain') return false;
+  if (!jobSlot.snapshot) return false;
+  if (sourceAiTab.id!==jobSlot.sourceTabId) return false;
+
+  const url=ctbReturnConversationUrl(sourceAiTab.url);
+  if (!url) return false;
+
+  if (
+    ctbChainNormalizeRunText(jobSlot.snapshot.text)!==
+    expectedText
+  ) return false;
+
+  try {
+    const result=await chrome.tabs.sendMessage(
+      sourceAiTab.id,{
+        action:'ctbFinalChainVerification',
+        recoveryUserKey:chainContext.recoveryUserKey,
+        gptProof:chainContext.gptProof ?? null,
+        conversationUrl:url,
+        snapshot:jobSlot.snapshot
+      },{frameId:0}
+    );
+
+    return result?.ok===true;
+  } catch {
+    return false;
+  }
+}
 async function handleAiToTelegramImpl(
   senderTabId,
   autoSend,
@@ -4646,16 +4755,21 @@ async function handleAiToTelegramImpl(
 
     if (sourceAiTab.initialUserKey) {
       const currentConfig =
-        await chrome.storage.local.get(
-          CTB_INITIAL_AUTO_KEY_BG
-        );
+        await chrome.storage.local.get([
+          CTB_INITIAL_AUTO_KEY_BG,
+          ctbInitialConversationSettingsKey(sourceAiTab.url)
+        ]);
 
       const active =
         currentConfig[CTB_INITIAL_AUTO_KEY_BG];
 
+      const settings = currentConfig[ctbInitialConversationSettingsKey(sourceAiTab.url)];
+
       if (
         active?.enabled !== true ||
         active.epoch !== sourceRequest.initialEpoch ||
+        settings?.autoSend !== true ||
+        settings?.autoReturn !== true ||
         !await ctbReadStrictRetrySource(
           sourceAiTab,
           strictExpectedText
@@ -4692,6 +4806,45 @@ async function handleAiToTelegramImpl(
       await ctbWriteReturnRoute(returnRoute);
     }
 
+    if (chainContext) {
+      const verified=await ctbVerifyChainBeforeTransfer(
+        sourceAiTab,
+        chainContext,
+        jobSlot,
+        strictExpectedText
+      );
+
+      if (!verified) {
+        const reason=
+          'GPT 완료보고 또는 실행 지침 변경으로 전송 차단';
+
+        if (returnRoute) {
+          await ctbChangeReturnRoute(
+            returnRoute.token,
+['sending'],
+            {
+              status:'delivery_failed',
+              phase:'chain_source_verification_failed',
+              error:reason,
+              completedAt:Date.now()
+            }
+          );
+        }
+
+        ctbTraceBackground('chain_final_verification_failed',{
+          sourceTabId:sourceAiTab.id
+        });
+
+        logTransferTiming('failure');
+
+        return {
+          ok:false,
+          sent:false,
+          sendAttempted:false,
+          error:reason
+        };
+      }
+    }
     telegramStartedAt = ctbTransferNow();
     const result = await ctbSendTelegramTransfer(
       tgTab.id,

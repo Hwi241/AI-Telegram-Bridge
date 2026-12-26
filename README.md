@@ -1,6 +1,6 @@
 # AI ↔ Telegram Bridge
 
-Chrome에서 ChatGPT, Claude, Gemini와 Telegram Web을 연결하는 확장 프로그램입니다. 011-73의 VM 직접 자동화 기능은 ChatGPT 대화에서 사용할 수 있습니다.
+Chrome에서 ChatGPT, Claude, Gemini와 Telegram Web을 연결하는 확장 프로그램입니다. 011-81의 VM 직접 자동화 기능은 ChatGPT 대화에서 사용할 수 있습니다.
 
 ## 설치
 
