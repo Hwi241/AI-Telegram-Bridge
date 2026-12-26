@@ -1,0 +1,5 @@
+# Local extension packages and backup copies
+/AI-Telegram-Bridge-*.zip
+*.bak
+*.bak_*
+*.bak-*
