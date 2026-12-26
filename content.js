@@ -6,7 +6,7 @@ window.__AI_TELEGRAM_BRIDGE_CONTENT_LOADED__ = true;
 
 // content.js v5.0
 // Claude, ChatGPT, Gemini, Telegram 범용 지원
-const CTB_RUNTIME_BUILD = '088-4-81-test';
+const CTB_RUNTIME_BUILD = '089-1';
 const ctbTelegramRefreshDocumentId =
   Math.random().toString(36).slice(2) +
   Date.now().toString(36);
@@ -4228,6 +4228,7 @@ async function chatgpt_sendDirect63(input,text,options) {
    if(!guard()||!matches())return blocked('INPUT_CHANGED');
    const button=ready();
    if(!button){await pause();continue}
+   options.beforeClick82?.();
    try{button.click()}catch{return blocked('CLICK_ERROR')}
    trace?.clicked();
    return {ok:true,pasted:true,sent:true,sendAttempted:true,transferMode:'inline'};
@@ -12801,7 +12802,7 @@ const direct44=(()=>{
      if(K.job(job))chrome.storage.local.set({['ctb.trace75.'+job]:{...values}}).catch(()=>{});
    }catch{}
  }
- let lastWait75='';
+ let lastWait75='',lastReason82=null;
  function wait75(){
    try{
      const job=state?.job;
@@ -12815,10 +12816,12 @@ const direct44=(()=>{
      if(lastWait75===job+reason)return;
      lastWait75=job+reason;
      save75(job,{at:Date.now(),stage:'PRECHECK',result:reason});
+     lastReason82={job,reason};
    }catch{}
  }
  function trace75(m){
    const start=Date.now(),d={at:start,peak:0,inputs:0,clicks:0,readySeen:0,filesSeen:0};
+   if(lastReason82?.job===m.job)d.waitReason=lastReason82.reason;
    let input,orig,watching=false;
    const seen=()=>{d.inputs++};
    function record(stage,result){
@@ -12875,6 +12878,18 @@ const direct44=(()=>{
      }
    };
  }
+ // Only abandon an exact, untouched paste from the current attempt.
+ // A click (including a throwing click handler) makes delivery uncertain.
+ function discardOwnPaste82(input,expected,guard,attempt){
+   if(!attempt.pasted||attempt.clicked||!input?.isConnected||
+      !input.isContentEditable||!guard()||
+      input.querySelector('img,video,button,[contenteditable=false]')||
+      input.innerText!==expected||ctbAutoReturnText(input)!==expected)return false;
+   const doc=input.ownerDocument;
+   input.replaceChildren(doc.createElement('p'));
+   input.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'deleteContentBackward'}));
+   return true;
+ }
  async function deliver(m,x,trace){
    const b=x.b,expected=m.text,orig=url(),input=chatgpt_getInputEl();
    if(!K.equal(b,m.b)||!K.report(expected)||
@@ -12891,7 +12906,11 @@ const direct44=(()=>{
      const at=chatgpt_getAttachmentState(input);
      return !at.busy&&!at.count;
    };
-   const pasted63=()=>{for(const type of events)document.addEventListener(type,watch,true)};
+   const attempt={pasted:false,clicked:false};
+   const pasted63=()=>{
+     attempt.pasted=true;
+     for(const type of events)document.addEventListener(type,watch,true);
+   };
    const notice55=setInterval(()=>{
      if(!touched&&Date.now()<m.until&&url()===orig&&state?.job===m.job&&state?.claim===m.digest)checkNotice55(m);
    },400);
@@ -12901,7 +12920,7 @@ const direct44=(()=>{
        return r?.ok===true&&guard();
      };
      const receipt=await chatgpt_pasteInput(expected,true,orig,{
-       autoReturn:true,guard44:guard,verifyTab44,pasted63,insert78,trace75:trace,until63:m.until,notice63:()=>checkNotice55(m)
+       autoReturn:true,guard44:guard,verifyTab44,pasted63,insert78,beforeClick82:()=>{attempt.clicked=true},trace75:trace,until63:m.until,notice63:()=>checkNotice55(m)
      });
      if(!receipt?.ok||!receipt.sent)return {code:touched?'USER_EDIT':receipt?.code||'INPUT_NOT_READY'};
      // A click consumes this attempt. Observe a new
@@ -12913,7 +12932,13 @@ const direct44=(()=>{
        await sleep(250);
      }
      return {code:'NO_NEW_TURN'};
-   }finally{clearInterval(notice55);for(const type of events)document.removeEventListener(type,watch,true)}
+   }finally{
+     clearInterval(notice55);
+     for(const type of events)document.removeEventListener(type,watch,true);
+     try{
+       if(!touched)discardOwnPaste82(input,chatgpt_normalizeComposerText(expected),guard,attempt);
+     }catch{ /* Preserve the original result if the editor was detached. */ }
+   }
  }
  if(SITE==='chatgpt'&&window===window.top)chrome.runtime.onMessage.addListener((m,s,send)=>{
     if(m?.action!=='directTab44'||s.id!==chrome.runtime.id||s.tab)return;

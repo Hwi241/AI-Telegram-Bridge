@@ -3,7 +3,7 @@
   'use strict';
   const ids = chrome.runtime.getManifest().externally_connectable?.ids;
   const controller = Array.isArray(ids) && ids.length === 1 && /^[a-p]{32}$/.test(ids[0]) ? ids[0] : null;
-  const release='283050b659920fa7257a56afd3d47b954cc5ba2f03ebb22508675dacc54b1939', boot=crypto.randomUUID();
+  const release='d4fb34da6095169e0f24c934b6d496cc0c45ee2bc9c5c5559c16a45567d34ab1', boot=crypto.randomUUID();
   const active = new Set(['sending','awaiting_job','awaiting_result','collecting_result',
     'delivering','awaiting_gpt','chain_dispatching']);
   let healthy=false, reloading=false;
@@ -413,21 +413,56 @@ function makeRooms50({chrome,K,locked,uuid=()=>crypto.randomUUID(),now=Date.now}
       for(let i=0;i<b.length;i+=8192)a+=String.fromCharCode(...b.subarray(i,i+8192));
       return btoa(a);
     };
+    // Prefer a responding tab, then keep that binding until it fails or navigates.
+    const unavailable82=new Map();
+    const reinjected82=new Map();
     const all=async()=>{
-      const one=new Map();
+      const one=new Map(),live=new Set();
       for(const t of await chrome.tabs.query({})){
         const room=chat(t);
         if(!room||t.incognito||t.status!=='complete'||t.discarded||t.pendingUrl)continue;
-        if(!one.has(room)||t.id<one.get(room).id)one.set(room,t);
+        live.add(t.id);
+        const old=one.get(room);
+        const rank=tab=>unavailable82.get(tab.id)===room?1:0;
+        if(!old||rank(t)<rank(old)||(rank(t)===rank(old)&&t.id<old.id))one.set(room,t);
+      }
+      for(const map of [unavailable82,reinjected82]){
+        for(const id of map.keys())if(!live.has(id))map.delete(id);
       }
       return [...one.values()];
     };
     const find=async room=>(await all()).find(t=>chat(t)===room);
-    const tabCall=(t,op,s,extra={})=>Promise.race([
-      chrome.tabs.sendMessage(t.id,{action:'directTab44',op,epoch:s.epoch,room:s.room,
-        until:Date.now()+(op==='post'?195000:4500),...extra},{frameId:0}).catch(hold),
-      new Promise(resolve=>setTimeout(()=>resolve(hold()),op==='post'?215000:2100))
-    ]);
+    async function recover82(t,s){
+      if(reloading||sending||Date.now()-(reinjected82.get(t.id)||0)<60000)return;
+      reinjected82.set(t.id,Date.now());
+      try{
+        const now=await chrome.tabs.get(t.id);
+        if(now.incognito||now.discarded||now.pendingUrl||now.status!=='complete'||chat(now)!==s.room)return;
+        // Never reload a page or duplicate a listener in a busy content script.
+        const [probe]=await chrome.scripting.executeScript({target:{tabId:t.id,frameIds:[0]},
+          func:()=>!window.__AI_TELEGRAM_BRIDGE_CONTENT_LOADED__});
+        if(!probe?.documentId||probe.result!==true||reloading||sending)return;
+        await chrome.scripting.executeScript({target:{tabId:t.id,documentIds:[probe.documentId]},files:['content.js']});
+      }catch{ /* The VM reports persistent outages. */ }
+    }
+    async function tabCall(t,op,s,extra={}){
+      let timer;
+      try{
+        const response=await Promise.race([
+          chrome.tabs.sendMessage(t.id,{action:'directTab44',op,epoch:s.epoch,room:s.room,
+            until:Date.now()+(op==='post'?195000:4500),...extra},{frameId:0}).catch(()=>null),
+          new Promise(resolve=>{timer=setTimeout(()=>resolve(null),op==='post'?215000:2100)})
+        ]);
+        if(op==='scan'||op==='check'){
+          if(response?.code)unavailable82.delete(t.id);
+          else{
+            unavailable82.set(t.id,s.room);
+            await recover82(t,s);
+          }
+        }
+        return response||hold();
+      }finally{clearTimeout(timer)}
+    }
     chrome.runtime.onMessage.addListener((m,s,reply)=>{
       if(m?.action==='directFinal44'){
         if(s.id!==chrome.runtime.id||s.frameId!==0||!s.tab||s.tab.incognito||!K.binding(m.b)||
@@ -672,9 +707,9 @@ function chatgpt_getComposerForm(input) {
         const rec=await read('ctb.once44.'+m.job),data=await read('ctb.trace75.'+m.job);
         const tag=v=>typeof v==='string'&&/^[A-Z_]{1,36}$/.test(v)?v:'NONE';
         const trace={};
-        if(data)for(const k of 'at stage last result ms bytes length lines hidden focus modal streaming dispatched prevented inputs immediate peak chars firstTextMs files uploading filesSeen button readySeen clicks verify sameRoom sameEditor jobMatch fallback inputMs buttonMs sampleError'.split(' ')){
+        if(data)for(const k of 'at stage last result waitReason ms bytes length lines hidden focus modal streaming dispatched prevented inputs immediate peak chars firstTextMs files uploading filesSeen button readySeen clicks verify sameRoom sameEditor jobMatch fallback inputMs buttonMs sampleError'.split(' ')){
           const v=data[k];
-          if(Number.isSafeInteger(v)||['stage','last','result','button'].includes(k)&&tag(v)!=='NONE')trace[k]=v;
+          if(Number.isSafeInteger(v)||['stage','last','result','waitReason','button'].includes(k)&&tag(v)!=='NONE')trace[k]=v;
         }
         return {code:'TRACE75',receipt:tag(rec?.code),reason:tag(rec?.reason),trace};
       }
@@ -693,6 +728,7 @@ function chatgpt_getComposerForm(input) {
           const t=tabs[cursor++%tabs.length],s=states[K.key(chat(t))];
           if(!s?.on||s.hold||s.claim||s.job||await busy(s.room))continue;
           const a=await tabCall(t,'scan',s);
+          if(unavailable82.has(t.id))return {code:'EMPTY'};
           if(a?.code!=='FOUND'||!K.eligible(s,a.b)||typeof a.raw!=='string')continue;
           if((await find(s.room))?.id!==t.id)return hold();
           return {code:'FOUND',b:K.route(a.b),data:encode(a.raw)};
