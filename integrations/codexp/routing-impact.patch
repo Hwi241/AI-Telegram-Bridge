@@ -1,0 +1,31 @@
+--- a/bridge.mjs
++++ b/bridge.mjs
+@@ -13631,6 +13631,8 @@
+
+   const lines = prompt.split('\n');
+   const targets = new Map();
++  let impactSection = false;
++  let comparisonList = false;
+   let fence = null;
+
+   function addTargets(names, lineNumber) {
+@@ -13678,6 +13680,19 @@
+       .replace(/^\x60([^\x60]+)\x60(?=\s*[:：=])/, '$1')
+       .replace(/^`([^`]+)`$/, '$1');
+
++    // A comparison inventory in an impact review is not a routing declaration.
++    // Require an established target and keep parsing commands and explicit fields.
++    if (!fence && /^(?:■|#{1,6}|\d+[.)])\s*/.test(raw)) {
++      const title = raw.replace(/^(?:■|#{1,6})?\s*(?:\d+[.)]\s*)?/, '');
++      impactSection = /^(?:다른|타)\s*프로젝트\s*영향\s*(?:조사|분석|확인|검토)\s*[:：]?$/.test(title);
++      comparisonList = false;
++      if (impactSection) continue;
++    }
++    if (comparisonList && !fence && /^[-*+]\s+/.test(raw) && exactNames(line).size) continue;
++    comparisonList = !fence && impactSection && targets.size === 1 &&
++      /프로젝트.*(?:설정|상태).*비교(?:한다|하세요|해)?[.:：]?$/.test(line) &&
++      !projectField.test(line);
++
+     if (!fence && !hasStage && reference.test(line)) {
+       if (heading || !/[:：]\s*\S/.test(line)) break;
+       continue;
