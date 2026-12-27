@@ -1,6 +1,6 @@
 # AI ↔ Telegram Bridge
 
-Chrome에서 ChatGPT, Claude, Gemini와 Telegram Web을 연결하는 확장 프로그램입니다. 089-1의 VM 직접 자동화 기능은 ChatGPT 대화에서 사용할 수 있습니다.
+Chrome에서 ChatGPT, Claude, Gemini와 Telegram Web을 연결하는 확장 프로그램입니다. 090-5의 VM 직접 자동화 기능은 ChatGPT 대화에서 사용할 수 있습니다.
 
 ## 설치
 
@@ -45,3 +45,10 @@ VM 직접 자동화가 켜진 ChatGPT 대화에서 VM이 새 작업을 확인할
 전송 버튼을 누르기 전에 실패했을 때, 이번 시도에서 입력한 보고서와 정확히 일치하고 사용자 편집·첨부·탭 변경이 없는 경우에만 입력한 내용을 회수합니다. 전송 여부가 불명확하거나 기존 초안이 있으면 그대로 둡니다.
 
 확장 프로그램과 VM 브리지는 별도로 적용합니다. 공개 워커를 변경했다면 운영용 워커에도 같은 변경을 반영해야 합니다. 로컬 연결 설정은 공개 저장소에 올리지 않습니다.
+
+
+## 공통 함수 검증
+
+`content.js`에서 RUN 판별과 입력창 확인 함수를 관리합니다. Chrome의 격리된 실행 환경에 필요한 사본과 공개 릴리스 식별값은 `python3 tools/sync-direct.py --write`로 갱신합니다. 쓰기 없이 검증하려면 `python3 tools/sync-direct.py`를 실행하세요. 별도 VM 브리지와의 RUN 규칙 비교에는 `--bridge /path/to/bridge.mjs`를 추가합니다.
+
+090-5에서는 RUN 첫 다섯 줄 안에 있는 CODEX_MODEL과 CODEX_SPEED를 프로젝트 설정과 대조합니다. 값이 다르면 등록을 보류합니다. REQUEST_ID는 브리지가 생성합니다.

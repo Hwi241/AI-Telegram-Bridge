@@ -3,7 +3,7 @@
   'use strict';
   const ids = chrome.runtime.getManifest().externally_connectable?.ids;
   const controller = Array.isArray(ids) && ids.length === 1 && /^[a-p]{32}$/.test(ids[0]) ? ids[0] : null;
-  const release='d4fb34da6095169e0f24c934b6d496cc0c45ee2bc9c5c5559c16a45567d34ab1', boot=crypto.randomUUID();
+  const release='e7b7c7a2e14ec043f8f73fbff9f03fda4de93e537f2562b952116023f8ed8f15', boot=crypto.randomUUID();
   const active = new Set(['sending','awaiting_job','awaiting_result','collecting_result',
     'delivering','awaiting_gpt','chain_dispatching']);
   let healthy=false, reloading=false;
@@ -60,12 +60,26 @@ function makeDirectKit44(){
   function parse(s){
     if(typeof s!=='string'||!s.isWellFormed()||size(s)>120000)return null;
     const lines=s.replace(/\r\n?/g,'\n').trim().split('\n');
-    if(lines.shift()?.trim()!=='/run'||lines.at(-1)?.trim()!=='실행해'||
-       !lines.slice(0,-1).some(x=>x.trim())||lines.some(x=>
-       /^\s*(?:\/(?:run2?|auto2?|fullauto2?)(?:\s|$)|(?:REQUEST_ID|CODEX_MODEL|CODEX_SPEED)\s*:)/i.test(x)))return null;
-    const label=/^\s*\[([^\]\n]+)\]/.exec(lines[0])?.[1]?.trim();
+    if(lines.shift()?.trim()!=='/run'||lines.at(-1)?.trim()!=='실행해')return null;
+    // Header settings are assertions only. Never pass them as job overrides.
+    const expected={};
+    for(let i=0;i<lines.length;i++){
+      const line=lines[i];
+      if(/^\s*(?:\/(?:run2?|auto2?|fullauto2?)(?:\s|$)|REQUEST_ID\s*:)/i.test(line))return null;
+      if(!/^\s*CODEX_(MODEL|SPEED)\s*:/i.test(line))continue;
+      const m=/^\s*CODEX_(MODEL|SPEED)\s*:\s*(\S+)\s*$/.exec(line);
+      if(!m||i>4||expected[m[1]]||
+          !(m[1]==='MODEL'?/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/:/^(low|medium|high)$/).test(m[2]))return null;
+      expected[m[1]]=m[2];
+      lines[i]='';
+    }
+    if(!lines.slice(0,-1).some(x=>x.trim()))return null;
+    // Only the header can supply the stage, never an example in the body.
+    const header=lines.find(line=>line.trim() &&
+      !/^\s*(?:프로젝트|project)\s*[:：=]\s*[\w.-]+\s*$/i.test(line));
+    const label=/^\s*\[([^\]\n]+)\]/.exec(header||'')?.[1]?.trim();
     const stage=/^[a-zA-Z0-9-]{1,40}$/.test(label||'')?label:'RUN';
-    return {stage,prompt:lines.join('\n')};
+    return {stage,prompt:lines.join('\n'),expected};
   }
   function normalizeReply(s){
     return typeof s==='string'?s.replace(/\r\n?/g,'\n').replace(/\u00a0/g,' ')

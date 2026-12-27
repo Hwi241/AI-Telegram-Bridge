@@ -6,7 +6,7 @@ window.__AI_TELEGRAM_BRIDGE_CONTENT_LOADED__ = true;
 
 // content.js v5.0
 // Claude, ChatGPT, Gemini, Telegram 범용 지원
-const CTB_RUNTIME_BUILD = '089-1';
+const CTB_RUNTIME_BUILD = '090-5';
 const ctbTelegramRefreshDocumentId =
   Math.random().toString(36).slice(2) +
   Date.now().toString(36);
@@ -12238,12 +12238,26 @@ function makeDirectKit44(){
   function parse(s){
     if(typeof s!=='string'||!s.isWellFormed()||size(s)>120000)return null;
     const lines=s.replace(/\r\n?/g,'\n').trim().split('\n');
-    if(lines.shift()?.trim()!=='/run'||lines.at(-1)?.trim()!=='실행해'||
-       !lines.slice(0,-1).some(x=>x.trim())||lines.some(x=>
-       /^\s*(?:\/(?:run2?|auto2?|fullauto2?)(?:\s|$)|(?:REQUEST_ID|CODEX_MODEL|CODEX_SPEED)\s*:)/i.test(x)))return null;
-    const label=/^\s*\[([^\]\n]+)\]/.exec(lines[0])?.[1]?.trim();
+    if(lines.shift()?.trim()!=='/run'||lines.at(-1)?.trim()!=='실행해')return null;
+    // Header settings are assertions only. Never pass them as job overrides.
+    const expected={};
+    for(let i=0;i<lines.length;i++){
+      const line=lines[i];
+      if(/^\s*(?:\/(?:run2?|auto2?|fullauto2?)(?:\s|$)|REQUEST_ID\s*:)/i.test(line))return null;
+      if(!/^\s*CODEX_(MODEL|SPEED)\s*:/i.test(line))continue;
+      const m=/^\s*CODEX_(MODEL|SPEED)\s*:\s*(\S+)\s*$/.exec(line);
+      if(!m||i>4||expected[m[1]]||
+          !(m[1]==='MODEL'?/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/:/^(low|medium|high)$/).test(m[2]))return null;
+      expected[m[1]]=m[2];
+      lines[i]='';
+    }
+    if(!lines.slice(0,-1).some(x=>x.trim()))return null;
+    // Only the header can supply the stage, never an example in the body.
+    const header=lines.find(line=>line.trim() &&
+      !/^\s*(?:프로젝트|project)\s*[:：=]\s*[\w.-]+\s*$/i.test(line));
+    const label=/^\s*\[([^\]\n]+)\]/.exec(header||'')?.[1]?.trim();
     const stage=/^[a-zA-Z0-9-]{1,40}$/.test(label||'')?label:'RUN';
-    return {stage,prompt:lines.join('\n')};
+    return {stage,prompt:lines.join('\n'),expected};
   }
   function normalizeReply(s){
     return typeof s==='string'?s.replace(/\r\n?/g,'\n').replace(/\u00a0/g,' ')
@@ -12509,6 +12523,52 @@ const direct44=(()=>{
    }catch{return}
    location.reload();
  }
+ // Inspection only. Never return page text, identifiers or credentials.
+ function inspectRun90(m,reasonCode){
+   if(chatgpt_isStreaming())return 'STREAMING';
+   if(!idle(m.epoch)||m.room!==room())return 'SCAN_BUSY';
+   const entries=latest().entries;
+   if(!entries.length)return 'NO_USER_TURN';
+   const marker=entries.findIndex(e=>A.idOf(e)===state.seen);
+   const first=entries.findIndex(e=>A.idOf(e)===state.firstUid);
+   const start=marker>=0?marker+(K.validId(state.base)?0:1):first>=0?first:entries.length-1;
+   const user=entries.at(-1).message;
+   const roots=document.querySelectorAll('[data-markdown-copy="code-block"],[id="code-block-viewer"],pre,.cm-content');
+   let reason='NO_NEW_CODE';
+   for(const n of Array.from(roots).reverse()){
+     const root=n.closest('[data-markdown-copy="code-block"]')||n.closest('[id="code-block-viewer"]')||n.closest('pre')||n;
+     if(!A.after(user,root))continue;
+     const lines=root.querySelectorAll('.cm-line');
+     const text=(lines.length?Array.from(lines,l=>l.textContent).join('\n'):chatgpt_extractCodeText(root)).replace(/\r\n?/g,'\n').trim();
+     if(!/\/run/i.test(text)){reason='NO_RUN_PREFIX';continue}
+     if(!entries[start])return 'CURSOR_AT_END';
+     if(!root.closest('[data-message-author-role="assistant"],[data-turn="assistant"],[data-conversation-role="assistant"],[data-chatgpt-search-unit-key$=":assistant"]'))return 'NO_ASSISTANT';
+     if(!A.visible(root))return 'BLOCK_HIDDEN';
+     if(root.querySelector('.cm-gap,.cm-virtualGap,.cm-foldPlaceholder,[aria-busy="true"],[data-truncated="true"]'))return 'BLOCK_PARTIAL';
+     if(!/^\/run[ \t]*\n/.test(text))return text.includes('\n/run\n')?'EXTRA_PREFIX':'BAD_RUN_PREFIX';
+     if(!/\n\s*실행해$/.test(text))return text.includes('실행해')?'EXTRA_SUFFIX':'BAD_RUN_END';
+     if(K.size(text)>120000)return 'RUN_TOO_LARGE';
+     if(!K.parse(text)){
+       const tags=[];
+       for(const [i,line] of text.split('\n').entries()){
+         const hit=/^\s*(REQUEST_ID|CODEX_MODEL|CODEX_SPEED)\s*:\s*(.*)$/i.exec(line);
+         if(hit){
+           const type=hit[1].toUpperCase(),value=hit[2].trim();
+           const valid=type==='REQUEST_ID'?/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value):
+             type==='CODEX_SPEED'?/^(low|medium|high)$/.test(value):/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(value);
+           tags.push(({REQUEST_ID:'R',CODEX_MODEL:'M',CODEX_SPEED:'S'})[type]+(valid?'V':'X')+(i+1));
+         }
+         if(i&&/^\s*\/(?:run2?|auto2?|fullauto2?)(?:\s|$)/i.test(line))tags.push('N'+(i+1));
+       }
+       if(tags.length)return ('META'+tags.length+'_'+tags.join('_')).slice(0,32);
+       return 'RUN_INVALID_BODY';
+     }
+     return reasonCode||'STATE_NOT_ELIGIBLE';
+   }
+   const last=Array.from(document.querySelectorAll('[data-message-author-role="assistant"],[data-turn="assistant"]')).at(-1);
+   if(!last||!A.after(user,last))return 'NO_NEW_ANSWER';
+   return /\/run/i.test(last.textContent)?'RUN_OUTSIDE_CODE':reason;
+ }
  function source(info={}){
    const stop=code=>{info.reason=code;return null};
    const entries=latest().entries;
@@ -12535,6 +12595,7 @@ const direct44=(()=>{
      if(!parsed)continue;
      const user=entries.findLast(e=>A.after(e.message,root)),uid=A.idOf(user);
      if(!uid)return stop('NO_USER_ID');
+     if(Object.keys(parsed.expected).length && user!==entries.at(-1))return stop('OLD_HEADER');
      const turn=assistant.closest('[data-turn-key],[data-testid^="conversation-turn-"],article')||assistant;
      const aid=answer46({assistant,turn},root,uid);
      if(!aid)return stop('NO_ANSWER_ID');
@@ -12947,7 +13008,7 @@ const direct44=(()=>{
       const returning=m.op==='post'||(m.op==='check'&&state?.job);
       const info={};
       const x=returning?replyTarget54(m):await scan(m,info);
-      if(m.op==='inspect60')return {code:x?'NEW_RUN':info.reason||(chatgpt_isStreaming()?'STREAMING':'NO_RUN')};
+      if(m.op==='inspect60')return {code:x?'NEW_RUN':inspectRun90(m,info.reason)};
       if(!x||m.b&&!K.equal(x.b,m.b)){
         if(returning&&m.op==='check')wait75();
         if(m.op==='post'&&K.job(m.job))save75(m.job,{at:Date.now(),stage:'POST',result:'TARGET_NOT_READY'});

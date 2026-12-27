@@ -1,0 +1,423 @@
+--- a/bridge.mjs
++++ b/bridge.mjs
+@@ -1561,4 +1561,7 @@
+     label || String(job?.type ?? '작업'),
+     ...(presentation.taskTitle ? [presentation.taskTitle] : []),
++    ...(job?.payload?.aiTg26?.source === 'Direct44'
++      ? [`Project: ${job.project} · Model: ${job.payload.model} · Speed: ${job.payload.reasoningEffort} · Session: ${job.payload.sessionId?.slice(0, 8) ?? 'new'}`]
++      : []),
+   ];
+ }
+@@ -1851,4 +1854,7 @@
+     await validateProjectDirectory(target.cwd);
+     effectiveResolution = target.resolution;
++    if (payload.aiTg26?.source === 'Direct44') {
++      effectiveResolution.projectResolutionSource = resolution.projectResolutionSource;
++    }
+     payload = {
+       ...payload,
+@@ -8805,4 +8811,13 @@
+ async function startSelectedGlobalJob(job) {
+   if (!await resolveGlobalJobProjectBeforeStart(job)) return false;
++  if (job.payload?.aiTg26?.source === 'Direct44' &&
++      !directJobExecutionMatches(job, bridgeState.projects, projectRegistry)) {
++    job.status = 'RECOVERY_REQUIRED';
++    job.recentReason = '등록된 프로젝트와 실행 설정이 일치하지 않습니다.';
++    job.updatedAt = new Date().toISOString();
++    await saveBridgeState();
++    await sendText(job.chatId, job.recentReason);
++    return false;
++  }
+   const linkedTask = findFullAutoTask(job.linkedTaskId);
+   if (linkedTask) linkedTask.workScope = job.payload.workScope;
+@@ -13532,10 +13547,24 @@
+     if(typeof s!=='string'||!s.isWellFormed()||size(s)>120000)return null;
+     const lines=s.replace(/\r\n?/g,'\n').trim().split('\n');
+-    if(lines.shift()?.trim()!=='/run'||lines.at(-1)?.trim()!=='실행해'||
+-       !lines.slice(0,-1).some(x=>x.trim())||lines.some(x=>
+-       /^\s*(?:\/(?:run2?|auto2?|fullauto2?)(?:\s|$)|(?:REQUEST_ID|CODEX_MODEL|CODEX_SPEED)\s*:)/i.test(x)))return null;
+-    const label=/^\s*\[([^\]\n]+)\]/.exec(lines[0])?.[1]?.trim();
++    if(lines.shift()?.trim()!=='/run'||lines.at(-1)?.trim()!=='실행해')return null;
++    // Header settings are assertions only. Never pass them as job overrides.
++    const expected={};
++    for(let i=0;i<lines.length;i++){
++      const line=lines[i];
++      if(/^\s*(?:\/(?:run2?|auto2?|fullauto2?)(?:\s|$)|REQUEST_ID\s*:)/i.test(line))return null;
++      if(!/^\s*CODEX_(MODEL|SPEED)\s*:/i.test(line))continue;
++      const m=/^\s*CODEX_(MODEL|SPEED)\s*:\s*(\S+)\s*$/.exec(line);
++      if(!m||i>4||expected[m[1]]||
++          !(m[1]==='MODEL'?/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/:/^(low|medium|high)$/).test(m[2]))return null;
++      expected[m[1]]=m[2];
++      lines[i]='';
++    }
++    if(!lines.slice(0,-1).some(x=>x.trim()))return null;
++    // Only the header can supply the stage, never an example in the body.
++    const header=lines.find(line=>line.trim() &&
++      !/^\s*(?:프로젝트|project)\s*[:：=]\s*[\w.-]+\s*$/i.test(line));
++    const label=/^\s*\[([^\]\n]+)\]/.exec(header||'')?.[1]?.trim();
+     const stage=/^[a-zA-Z0-9-]{1,40}$/.test(label||'')?label:'RUN';
+-    return {stage,prompt:lines.join('\n')};
++    return {stage,prompt:lines.join('\n'),expected};
+   }
+   function normalizeReply(s){
+@@ -13554,5 +13583,5 @@
+   const route=b=>Object.fromEntries(fields.map(k=>[k,b[k]]));
+   const eligible=(s,b)=>s?.on===true&&binding(b)&&s.epoch===b.epoch&&s.room===b.room&&
+-    s.seen!==b.uid&&s.base!==b.aid&&
++    (validId(s.base)?s.base!==b.aid:s.seen!==b.uid)&&
+     (!s.pending||equal(s.pending,b))&&!s.hold;
+   const key=room=>'ctb.direct44.'+room;
+@@ -13630,6 +13659,14 @@
+   }
+
+-  const lines = prompt.split('\n');
++  const lines = prompt.split(/\r\n?|\n/);
+   const targets = new Map();
++  // Strong declarations and executable instructions outrank incidental mentions.
++  const hints = new Map();
++  let headerDeclared = false;
++  let inBody = false;
++  // Reference headings last until the next heading or explicit work instruction.
++  // Inline examples last for one paragraph.
++  let context = 'normal';
++  let targetSection = false;
+   let impactSection = false;
+   let comparisonList = false;
+@@ -13644,5 +13681,9 @@
+   for (let index = 0; index < lines.length; index += 1) {
+     const raw = lines[index].trim();
+-    if (!raw || raw.startsWith('>')) continue;
++    if (!raw) {
++      if (context === 'example') context = 'normal';
++      continue;
++    }
++    if (raw.startsWith('>')) continue;
+
+     const marker = raw.match(/^(`{3,}|~{3,})\s*([\w-]*)\s*$/);
+@@ -13651,5 +13692,5 @@
+         fence = {
+           marker: marker[1],
+-          shell: /^(?:sh|bash|zsh|shell|console)$/i.test(marker[2]),
++          shell: !inBody && context === 'normal' && /^(?:sh|bash|zsh|shell|console)$/i.test(marker[2]),
+         };
+       } else if (
+@@ -13667,6 +13708,4 @@
+     if (fence && !fence.shell) continue;
+
+-    const numbered = /^\d+[.)]\s+/.test(raw);
+-    const heading = /^(?:#{1,6}|\d+[.)])\s+/.test(raw);
+     const stageTitle = /^\[[A-Za-z0-9-]{1,40}\](?:\s+|$)/;
+     const hasStage = stageTitle.test(raw);
+@@ -13681,30 +13720,49 @@
+       .replace(/^`([^`]+)`$/, '$1');
+
+-    // A comparison inventory in an impact review is not a routing declaration.
+-    // Require an established target and keep parsing commands and explicit fields.
+-    if (!fence && /^(?:■|#{1,6}|\d+[.)])\s*/.test(raw)) {
+-      const title = raw.replace(/^(?:■|#{1,6})?\s*(?:\d+[.)]\s*)?/, '');
+-      impactSection = /^(?:다른|타)\s*프로젝트\s*영향\s*(?:조사|분석|확인|검토)\s*[:：]?$/.test(title);
++    const section = !fence && /^(?:■|#{1,6}\s|\d+[.)]\s)/.test(raw);
++    const title = line.replace(/^■\s*/, '').replace(/^\d+[.)]\s*/, '');
++    const isSetup = setupHeading.test(title) || /^(?:실제\s*)?(?:작업|수정|실행)\s*대상[:：]?$/.test(title);
++    if (section || isSetup || bodyHeading.test(title)) {
++      context = /^(?:참고|예시|예제|인용|과거 보고|이전 보고|reference|examples?)/i.test(title)
++        ? 'reference' : 'normal';
++      targetSection = isSetup || /^(?:수정|작업|실행)\s*[:：]?$/.test(title);
++      impactSection = /프로젝트.*(?:영향|비교)/.test(title);
+       comparisonList = false;
+-      if (impactSection) continue;
+-    }
+-    if (comparisonList && !fence && /^[-*+]\s+/.test(raw) && exactNames(line).size) continue;
+-    comparisonList = !fence && impactSection && targets.size === 1 &&
+-      /프로젝트.*(?:설정|상태).*비교(?:한다|하세요|해)?[.:：]?$/.test(line) &&
+-      !projectField.test(line);
+-
+-    if (!fence && !hasStage && reference.test(line)) {
+-      if (heading || !/[:：]\s*\S/.test(line)) break;
++      if (!isSetup && !projectField.test(line)) inBody = true;
++      if (isSetup && !projectField.test(line)) continue;
++    }
++    const explicitWork = /^(?:실제\s*)?(?:(?:작업|대상)\s*프로젝트|(?:작업|수정)\s*대상|target project)\s*[:：=]/i.test(line);
++    if (explicitWork && !fence && context !== 'exampleStart') context = 'normal';
++    if (context === 'reference') continue;
++    if (!fence && !hasStage && (reference.test(line) ||
++        /^(?:예제|코드 예시|과거 보고서|이전 보고서|비교 대상|프로젝트 목록|examples?)\s*[:：]?$/i.test(line) ||
++        /다음\s*형식.*(?:인식|예시|지원)/.test(line))) {
++      context = /[:：]\s*\S/.test(line) ? 'normal' : 'exampleStart';
+       continue;
+     }
+-    if (!fence && setupHeading.test(line) && !projectField.test(line)) continue;
+-    if (!fence && !hasStage && (/^={10,}$/.test(line) || bodyHeading.test(line))) break;
+-
++    if (context !== 'normal') {
++      context = 'example';
++      continue;
++    }
++    if (!fence && (bodyHeading.test(title) || /^={10,}$/.test(line))) {
++      inBody = true;
++      continue;
++    }
++    if (comparisonList && /^[-*+]\s+/.test(raw) && exactNames(line).size) continue;
++    comparisonList = impactSection && (targets.size || hints.size || Object.hasOwn(registry, previous)) &&
++      /프로젝트.*(?:설정|상태).*비교(?:한다|하세요|해)?[.:：]?$/.test(line) && !projectField.test(line);
++
++    // Object properties and relative subdirectory changes do not select a project.
++    if (/^\s+/.test(lines[index]) && /^(?:repository|project)\s*:\s*.*[,;{]$/.test(line) &&
++        (/[({]/.test(line) || /[,{]\s*$/.test(lines[index-1] || ''))) continue;
+     const setupCommand = line.replace(/^(?:기준|작업\s*기준|실행\s*환경)\s*[:：]\s*(?=cd\s)/, '');
+     const cd = setupCommand.match(cdLine);
+-    const declaration = !fence && line.match(projectField);
+-    if (!fence && numbered && !cd && !declaration) break;
++    const short = !hasStage && (!inBody || targetSection) && (line.match(/^(프로젝트|project)(\s+)(\S+)$/i)
++      || line.match(/^(프로젝트|project)()()$/i));
++    const declaration = !fence && (line.replace(/^실제\s*(?=작업|대상|수정)/, '').match(projectField) || short);
+
+     if (cd || /^cd(?:\s|$)/.test(setupCommand)) {
++      if (cd && targets.size === 1 && /^(?:\.\/)?[\w.-]+(?:\/[\w.-]+)*$/.test(unquote(cd[1])) &&
++          !unquote(cd[1]).split('/').includes('..')) continue;
+       const names = cd ? pathsFor(unquote(cd[1])) : new Set();
+       if (!names.size) return { code: 'PROJECT_UNKNOWN', lines: [lineNumber] };
+@@ -13714,9 +13772,13 @@
+
+     if (fence) continue;
++    // Keep explicit work instructions in the body. Examples were excluded above.
+
+     if (declaration) {
+       const [, field, separator, inline] = declaration;
+       const next = lines[index + 1]?.trim() || '';
+-      if (!inline && (!next || next === '실행해' || /^cd(?:\s|$)/.test(next))) continue;
++      if (!inline && (!next || next === '실행해' || projectField.test(next) || /^cd(?:\s|$)/.test(next))) {
++        if (/^(?:주|작업|수정)\s*대상$/.test(field)) continue;
++        return { code: 'PROJECT_UNKNOWN', lines: [lineNumber] };
++      }
+       const target = unquote((inline || next).replace(/\s*(?:입니다|이다)[.!。]?$/, ''));
+       if (previousHint.test(target)) {
+@@ -13728,5 +13790,4 @@
+       const genericScope = /^(?:주|작업|수정)\s*대상$/i.test(field);
+       if (!names.size && genericScope && !looksLikePath(target)) {
+-        if (numbered) break;
+         continue;
+       }
+@@ -13734,4 +13795,5 @@
+       if (!names.size) return { code: 'PROJECT_UNKNOWN', lines: [targetLine] };
+
++      if (!inBody) headerDeclared = true;
+       addTargets(names, targetLine);
+       if (!inline) index += 1;
+@@ -13747,7 +13809,13 @@
+       return { code: 'PROJECT_UNKNOWN', lines: [lineNumber] };
+     }
+-    addTargets(names, lineNumber);
+-  }
+-
++    if (natural || targetSection) addTargets(names, lineNumber);
++    else if (!inBody || impactSection) {
++      for (const name of names) if (!hints.has(name)) hints.set(name, lineNumber);
++    }
++  }
++
++  if (!headerDeclared) {
++    for (const [name, at] of hints) if (!targets.has(name)) targets.set(name, at);
++  }
+   const candidates = [...targets.keys()];
+   if (candidates.length > 1) {
+@@ -13755,8 +13823,8 @@
+   }
+   if (candidates.length === 1) {
+-    return { code: 'RESOLVED', project: candidates[0] };
++    return { code: 'RESOLVED', project: candidates[0], source: 'declaration' };
+   }
+   if (previous !== 'unassigned' && Object.hasOwn(registry, previous)) {
+-    return { code: 'RESOLVED', project: previous };
++    return { code: 'RESOLVED', project: previous, source: 'previous_route' };
+   }
+   return { code: 'PROJECT_NEEDED' };
+@@ -13764,4 +13832,16 @@
+
+ // AI-TG 011-44. Poll the existing authenticated, forced SSH command. No listener added.
++function directJobExecutionMatches(job, projects, registry) {
++  const p = job.payload;
++  const project = projects[job.project];
++  const session = p.sessionId ?? null;
++  return Boolean(project && job.project === p.aiTg26.project &&
++    job.cwd === registry[job.project] && job.cwd === project.workdir &&
++    p.executionTarget?.project === job.project && p.executionTarget?.cwd === job.cwd &&
++    isValidModelId(p.model) && ALLOWED_REASONING_EFFORTS.has(p.reasoningEffort) &&
++    (!session || !Object.entries(projects).some(([name, other]) =>
++      name !== job.project && other.lastSessionId === session)));
++}
++
+ function directRouteAllowed44(projectName,chatId,metadata){
+   const k=makeDirectKit44();
+@@ -13792,3 +13872,3 @@
+     if(!K.job(job.id))throw Error('JOB_ID');return out+'/'+job.id+suffix;
+   };
+-  const call=overrides.call||((packet)=>new Promise((resolve,reject)=>{
++  const transport=overrides.call||((packet)=>new Promise((resolve,reject)=>{
+@@ -13804,4 +13884,22 @@
+     child.stdin.on('error',()=>{});
+     child.stdin.end(JSON.stringify({action:'manage011',op:'direct44',packet})+'\n');
++  }));
++  // The native host has a single nonblocking lock. Serialize all Direct44 traffic.
++  let tail = Promise.resolve();
++  function serial(task) {
++    const result = tail.then(task);
++    tail = result.catch(()=>{});
++    return result;
++  }
++  const call = packet => {
++    const queued = Date.now();
++    return serial(()=>{
++      if (stopping || (packet.op==='rooms50' && Date.now()-queued>2000)) return {code:'BUSY'};
++      return transport(packet);
++    });
++  };
++  const diagnostic = (args,timeout) => serial(()=>new Promise(resolve=>{
++    execFile('@HOME@/.local/bin/ai-tg-manage',args,{timeout,maxBuffer:1048576},
++      (error,out,err)=>resolve({error,out,err}));
+   }));
+   const rows=()=>bridgeState.jobQueue.jobs;
+@@ -13854,4 +13952,8 @@
+       if (lastProjectDiagnostic61 !== key) {
+         lastProjectDiagnostic61 = key;
++        const reason = {PROJECT_UNKNOWN:'등록되지 않았거나 잘못된 프로젝트 지정',
++          PROJECT_CONFLICT:'서로 다른 작업 대상 지정',PROJECT_NEEDED:'작업 프로젝트 미지정'};
++        const location = dest.lines?.length ? ' ('+dest.lines.join(', ')+'행)' : '';
++        warn82('RUN 등록 보류 · '+(reason[dest.code]||'프로젝트 확인 필요')+location);
+         console.warn('CTB_PROJECT_ROUTE ' + JSON.stringify({
+           stage: parsed.stage,
+@@ -13863,10 +13965,9 @@
+       return;
+     }
+-    lastProjectDiagnostic61 = '';
+     b.project=dest.project;
+     if(!K.binding(b)){status61='PROJECT_KEY';return}
+     if(!Object.hasOwn(projectRegistry,b.project)||!Object.hasOwn(bridgeState.projects,b.project))return;
+     const project=bridgeState.projects[b.project],resolution={project:b.project,submissionProject:b.project,
+-      projectResolution:'resolved',projectResolutionSource:'declaration'};
++      projectResolution:'resolved',projectResolutionSource:dest.source};
+     if(!project?.workdir||project.workdir!==projectRegistry[b.project])return;
+     const duplicate=rows().find(j=>j.type==='RUN'&&metadata(j)?.room===b.room&&metadata(j)?.aid===b.aid);
+@@ -13876,4 +13977,17 @@
+       return;
+     }
++    const expected=parsed.expected;
++    if ((expected.MODEL && expected.MODEL!==project.model) ||
++        (expected.SPEED && expected.SPEED!==project.reasoningEffort)){
++      status61='SETTINGS_MISMATCH';
++      const key=b.aid+':'+status61;
++      if(lastProjectDiagnostic61!==key){
++        lastProjectDiagnostic61=key;
++        console.warn('CTB_PROJECT_ROUTE',status61, b.project);
++        warn82('RUN 등록 보류 · '+b.project+' 설정과 요청이 다릅니다. 현재 '+project.model+' / '+project.reasoningEffort+' · 요청 '+(expected.MODEL||'기본')+' / '+(expected.SPEED||'기본'));
++      }
++      return;
++    }
++    lastProjectDiagnostic61='';
+     if(!gate()||(await call({op:'bind',b})).code!=='BOUND'||!gate()){status61='WAIT_BIND';return}
+     const req=randomUUID();
+@@ -13881,4 +13995,8 @@
+       {project,resolution,meta:{...b,source:'Direct44',phase:'QUEUED',linked:false}});
+     if(!job||!match(job,b)||job.payload.requestId!==req)return;
++    console.log('CTB_PROJECT_ROUTE ' + JSON.stringify({
++      stage: parsed.stage, code: dest.code, project: job.project,
++      cwd: job.cwd, source: dest.source,
++    }));
+     status61='REGISTERED';await connect(job);
+   }
+@@ -13902,22 +14020,22 @@
+       .catch(()=>console.error('AI_TG_ALERT_FAILED'));
+   }
+-  let nextProbe=0, misses=0, warned=false, probing=false;
+-  function probe82(){
+-    if(overrides.call||probing||Date.now()<nextProbe||!gate())return;
+-    probing=true;
++  let nextProbe=0, lastFault='', misses=0;
++  async function probe82(){
++    if(overrides.call||Date.now()<nextProbe||!gate())return;
+     nextProbe=Date.now()+60000;
+-    execFile('@HOME@/.local/bin/ai-tg-manage',['status'],{timeout:12000,maxBuffer:65536},(err,out)=>{
+-      probing=false;
+-      const unavailable=!!err||!/^LIVE /m.test(out);
+-      const broken=/^TAB chatgpt [0-9]+ NO_RESPONSE/m.test(out);
+-      if(!unavailable&&!broken){misses=0;warned=false;return}
+-      if(++misses<2||warned)return;
+-      warned=true;
+-      console.error(unavailable?'AI_TG_HOST_UNAVAILABLE':'AI_TG_TAB_NO_RESPONSE');
+-      warn82(unavailable?'노트북 연결 확인 실패. 자동화 상태를 확인해 주세요.':
+-        'ChatGPT 탭이 연속 두 번 응답하지 않았습니다. RUN 접수 여부를 확인해 주세요.');
+-    });
+-  }
+-  function noteReady(job,code) {
++    const {error,out,err}=await diagnostic(['status'],22000);
++    if (/TABS_BUSY|AI_TG_BUSY/.test(err)) { nextProbe=Date.now()+5000; return; }
++    const fault=error?.killed ? 'TIMEOUT' : error||!/^LIVE /m.test(out) ? 'STATUS_FAILED' :
++      /^TAB chatgpt [0-9]+ NO_RESPONSE/m.test(out) ? 'TAB_NO_RESPONSE' : '';
++    if(fault!==lastFault){lastFault=fault;misses=0}
++    if(!fault)return;
++    console.error(new Date().toISOString(),'AI_TG_'+fault);
++    if(++misses===2)warn82({
++      TIMEOUT:'노트북 상태 조회가 연속 두 번 시간 초과됐습니다.',
++      STATUS_FAILED:'확장 프로그램 상태 조회가 연속 두 번 실패했습니다. SSH와 Chrome 연결을 확인해 주세요.',
++      TAB_NO_RESPONSE:'ChatGPT 탭이 연속 두 번 응답하지 않았습니다. RUN 접수 여부를 확인해 주세요.'
++    }[fault]);
++  }
++  async function noteReady(job,code) {
+     const now=Date.now(), prior=replyWait.get(job.id);
+     if(code==='READY'||code==='OFF'){
+@@ -13932,17 +14050,16 @@
+     logRunReport(job.id,'chatgpt_wait',detail);
+     if(overrides.call||!K.job(job.id))return;
+-    execFile('@HOME@/.local/bin/ai-tg-manage',['report',job.id],
+-      {timeout:9000,maxBuffer:1048576},(error,out)=>{
+-        try{
+-          if(error)throw error;
+-          const tabs=JSON.parse(out).tabs.filter(t=>t.site==='chatgpt');
+-          const active=tabs.find(t=>t.active===true);
+-          logRunReport(job.id,'chatgpt_wait_snapshot',{...detail,
+-            tabs:tabs.length,unresponsive:tabs.filter(t=>!t.response).length,
+-            active:!!active,streaming:active?.streaming===true,
+-            autoReturn:active?.autoReturn===true,autoSend:active?.autoSend===true,
+-            failure:!!active?.lastFailure});
+-        }catch{logRunReport(job.id,'chatgpt_wait_snapshot_unavailable',detail)}
+-      });
++    const {error,out}=await diagnostic(['report',job.id],9000);
++    try{
++      if(error)throw error;
++      const tabs=JSON.parse(out).tabs.filter(t=>t.site==='chatgpt');
++      const active=tabs.find(t=>t.active===true);
++      logRunReport(job.id,'chatgpt_wait_snapshot',{...detail,
++        tabs:tabs.length,unresponsive:tabs.filter(t=>!t.response).length,
++        active:!!active,streaming:active?.streaming===true,
++        autoReturn:active?.autoReturn===true,autoSend:active?.autoSend===true,
++        failure:!!active?.lastFailure});
++    }catch{logRunReport(job.id,'chatgpt_wait_snapshot_unavailable',detail)}
++
+   }
+   async function update(job){
+@@ -13955,5 +14072,5 @@
+     if(!m.linked){await connect(job);return}
+     if(['FAILED','CANCELLED','RECOVERY_REQUIRED'].includes(job.status)||m.phase.endsWith('_HOLD')){
+-      const s=await call(control('stop',job));m.notified=s.code==='LINKED'||s.code==='OFF';await persist();return;
++      const s=await call(control('stop',job));if(s.code==='LINKED'||s.code==='OFF'){m.notified=true;await persist()}return;
+     }
+     if(job.status!=='DONE'||!K.hex(m.digest))return;
+@@ -13970,9 +14087,9 @@
+       return;
+     }
++    // DONE + READY are persisted by the completion handler before wake80.
+     if(m.phase!=='READY')return;
+-    await persist();
+     if(stopping||job.status!=='DONE'||m.phase!=='READY')return;
+     const result=await reportCall('ready',job).catch(()=>({code:'OFFLINE'}));
+-    noteReady(job,result.code);
++    await noteReady(job,result.code);
+     if(result.code==='OFF'){
+       m.phase='STOPPED';
+@@ -14049,5 +14166,5 @@
+     const started=Date.now();
+     try{
+-      if(scan)probe82();
++      if(scan)await probe82();
+       const open=rows().filter(j=>active80(j)&&
+         (!metadata(j).linked||!['QUEUED','RUNNING','WAIT_USAGE'].includes(j.status)));
