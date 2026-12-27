@@ -6,7 +6,7 @@ window.__AI_TELEGRAM_BRIDGE_CONTENT_LOADED__ = true;
 
 // content.js v5.0
 // Claude, ChatGPT, Gemini, Telegram 범용 지원
-const CTB_RUNTIME_BUILD = '090-5';
+const CTB_RUNTIME_BUILD = '090-6';
 const ctbTelegramRefreshDocumentId =
   Math.random().toString(36).slice(2) +
   Date.now().toString(36);
@@ -12595,11 +12595,12 @@ const direct44=(()=>{
      if(!parsed)continue;
      const user=entries.findLast(e=>A.after(e.message,root)),uid=A.idOf(user);
      if(!uid)return stop('NO_USER_ID');
-     if(Object.keys(parsed.expected).length && user!==entries.at(-1))return stop('OLD_HEADER');
      const turn=assistant.closest('[data-turn-key],[data-testid^="conversation-turn-"],article')||assistant;
      const aid=answer46({assistant,turn},root,uid);
      if(!aid)return stop('NO_ANSWER_ID');
+     // A completed answer permits idle refresh even after its user turn changes.
      if(aid===state.base)return stop('ALREADY_HANDLED');
+     if(Object.keys(parsed.expected).length && user!==entries.at(-1))return stop('OLD_HEADER');
      return {uid,aid,text,parsed};
    }
    return null;
