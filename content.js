@@ -6,7 +6,7 @@ window.__AI_TELEGRAM_BRIDGE_CONTENT_LOADED__ = true;
 
 // content.js v5.0
 // Claude, ChatGPT, Gemini, Telegram 범용 지원
-const CTB_RUNTIME_BUILD = '090-6';
+const CTB_RUNTIME_BUILD = '090-7';
 const ctbTelegramRefreshDocumentId =
   Math.random().toString(36).slice(2) +
   Date.now().toString(36);
@@ -12485,7 +12485,7 @@ const direct44=(()=>{
  }
  // Find the newest complete RUN after our cursor, even with ordinary turns below it.
  // VM scans drive this per-tab clock. A reload advances the next check, not the last activity.
- const fast73=5*60*1000, hour73=60*60*1000;
+ const fast73=3*60*1000, hour73=60*60*1000;
  let active73=0, due73=0, user73='';
  const key73=()=> 'ctb.idle73.'+room();
  function activity72(){

@@ -3,7 +3,7 @@
   'use strict';
   const ids = chrome.runtime.getManifest().externally_connectable?.ids;
   const controller = Array.isArray(ids) && ids.length === 1 && /^[a-p]{32}$/.test(ids[0]) ? ids[0] : null;
-  const release='613eb8f9458b8e5b5cb8b24c051a6b23911cfede76a24ea4e78e52946d182c76', boot=crypto.randomUUID();
+  const release='c88f1917c1dfee6594963c33c7b379e21e57c6a583cd04546d654accfa92eb38', boot=crypto.randomUUID();
   const active = new Set(['sending','awaiting_job','awaiting_result','collecting_result',
     'delivering','awaiting_gpt','chain_dispatching']);
   let healthy=false, reloading=false;

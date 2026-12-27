@@ -31,6 +31,14 @@ const run = Function('opts', code + `
   const idle=()=>true, room=()=>1, installing=false, legacyBusy49=()=>false;
   const clean = () => !opts.draft;
   activity72();
+  if (opts.cadence) {
+    const scan = () => idleRefresh72({room:1,until:now+4500},{});
+    now += 3600000;
+    scan();
+    const afterHour = due73-now;
+    activity72();
+    return [afterHour,due73-now];
+  }
   let info, found;
   for (; now < 480000; now += 3000) {
     info = {};
@@ -43,10 +51,11 @@ const run = Function('opts', code + `
 `);
 const text='/run\n프로젝트: demo\nCODEX_MODEL: demo\nCODEX_SPEED: medium\n[TEST] 작업\n실행해';
 const answer='bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb';
-assert.deepEqual(run({text}), ['ALREADY_HANDLED',1,false,300000]);
-assert.deepEqual(run({text:text.replace(/^CODEX_.*\n/gm,'')}), ['ALREADY_HANDLED',1,false,300000]);
+assert.deepEqual(run({text}), ['ALREADY_HANDLED',1,false,180000]);
+assert.deepEqual(run({text:text.replace(/^CODEX_.*\n/gm,'')}), ['ALREADY_HANDLED',1,false,180000]);
 assert.deepEqual(run({text,draft:true}), ['ALREADY_HANDLED',0,false,480000]);
 assert.deepEqual(run({text,answer}), ['OLD_HEADER',0,false,480000]);
 assert.deepEqual(run({text,answer:''}), ['NO_ANSWER_ID',0,false,480000]);
 assert.deepEqual(run({text,answer,fresh:true}), [undefined,0,true,0]);
-console.log('6 idle refresh scenarios passed');
+assert.deepEqual(run({cadence:true}), [3600000,180000]);
+console.log('7 idle refresh scenarios passed');
