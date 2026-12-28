@@ -6,7 +6,7 @@ window.__AI_TELEGRAM_BRIDGE_CONTENT_LOADED__ = true;
 
 // content.js v5.0
 // Claude, ChatGPT, Gemini, Telegram 범용 지원
-const CTB_RUNTIME_BUILD = '090-7';
+const CTB_RUNTIME_BUILD = '090-11';
 const ctbTelegramRefreshDocumentId =
   Math.random().toString(36).slice(2) +
   Date.now().toString(36);
@@ -12523,6 +12523,31 @@ const direct44=(()=>{
    }catch{return}
    location.reload();
  }
+ // ChatGPT uses different turn wrappers across conversations.
+ const assistantSelector90='[data-message-author-role="assistant"],[data-turn="assistant"],[data-conversation-role="assistant"],[data-chatgpt-search-unit-key$=":assistant"]';
+ function answers90(entry,next){
+   if(!entry?.message?.isConnected)return [];
+   return Array.from(document.querySelectorAll(assistantSelector90)).filter(a=>
+     A.after(entry.message,a)&&(!next||A.after(a,next))&&A.visible(a)&&a.textContent.trim());
+ }
+ // Never return text, conversation ids or the stored digest in diagnostics.
+ async function checkPosted90(m){
+   if(m.room!==room()||!K.hex(m.digest))return {code:'WRONG_ROOM'};
+   const entries=latest().entries;
+   for(const entry of entries.slice(-6).reverse()){
+     const node=entry.message;
+     const body=node.querySelector('[data-markdown-text-style="user-message"],.whitespace-pre-wrap,[data-testid="user-message"]')||node;
+     for(const text of new Set([body.innerText,body.textContent,chatgpt_readCodeNodeText(body)])){
+       if(!text||await A.hash(K.normalizeReply(text))!==m.digest)continue;
+       if(m.room!==room()||!node.isConnected)return {code:'CHANGED'};
+       const next=entries[entries.indexOf(entry)+1]?.message;
+       const answers=answers90(entry,next);
+       if(answers.length)return {code:answers.some(a=>/\/run\b/i.test(a.textContent))?'MATCH_ANSWER_RUN':'MATCH_ANSWER_NO_RUN'};
+       return {code:next?'MATCH_PAST':'MATCH_WAIT_ANSWER'};
+     }
+   }
+   return {code:'NOT_IN_RECENT_TURNS'};
+ }
  // Inspection only. Never return page text, identifiers or credentials.
  function inspectRun90(m,reasonCode){
    if(chatgpt_isStreaming())return 'STREAMING';
@@ -12542,7 +12567,7 @@ const direct44=(()=>{
      const text=(lines.length?Array.from(lines,l=>l.textContent).join('\n'):chatgpt_extractCodeText(root)).replace(/\r\n?/g,'\n').trim();
      if(!/\/run/i.test(text)){reason='NO_RUN_PREFIX';continue}
      if(!entries[start])return 'CURSOR_AT_END';
-     if(!root.closest('[data-message-author-role="assistant"],[data-turn="assistant"],[data-conversation-role="assistant"],[data-chatgpt-search-unit-key$=":assistant"]'))return 'NO_ASSISTANT';
+     if(!root.closest(assistantSelector90))return 'NO_ASSISTANT';
      if(!A.visible(root))return 'BLOCK_HIDDEN';
      if(root.querySelector('.cm-gap,.cm-virtualGap,.cm-foldPlaceholder,[aria-busy="true"],[data-truncated="true"]'))return 'BLOCK_PARTIAL';
      if(!/^\/run[ \t]*\n/.test(text))return text.includes('\n/run\n')?'EXTRA_PREFIX':'BAD_RUN_PREFIX';
@@ -12565,9 +12590,9 @@ const direct44=(()=>{
      }
      return reasonCode||'STATE_NOT_ELIGIBLE';
    }
-   const last=Array.from(document.querySelectorAll('[data-message-author-role="assistant"],[data-turn="assistant"]')).at(-1);
-   if(!last||!A.after(user,last))return 'NO_NEW_ANSWER';
-   return /\/run/i.test(last.textContent)?'RUN_OUTSIDE_CODE':reason;
+   const answers=answers90(entries.at(-1));
+   if(!answers.length)return 'NO_NEW_ANSWER';
+   return answers.some(a=>/\/run\b/i.test(a.textContent))?'RUN_OUTSIDE_CODE':'ANSWER_NO_RUN';
  }
  function source(info={}){
    const stop=code=>{info.reason=code;return null};
@@ -12586,7 +12611,7 @@ const direct44=(()=>{
      if(searched.has(root))continue;
      searched.add(root);
      if(!A.after(entries[start].message,root))continue;
-     const assistant=root.closest('[data-message-author-role="assistant"],[data-turn="assistant"],[data-conversation-role="assistant"],[data-chatgpt-search-unit-key$=":assistant"]');
+     const assistant=root.closest(assistantSelector90);
      if(!assistant||!A.visible(root)||root.closest('[data-message-author-role="user"],[data-turn="user"],[data-markdown-text-style="user-message"]')||
         root.querySelector('.cm-gap,.cm-virtualGap,.cm-foldPlaceholder,[aria-busy="true"],[data-truncated="true"]'))continue;
      const lines=root.querySelectorAll('.cm-line');
@@ -12985,15 +13010,24 @@ const direct44=(()=>{
        autoReturn:true,guard44:guard,verifyTab44,pasted63,insert78,beforeClick82:()=>{attempt.clicked=true},trace75:trace,until63:m.until,notice63:()=>checkNotice55(m)
      });
      if(!receipt?.ok||!receipt.sent)return {code:touched?'USER_EDIT':receipt?.code||'INPUT_NOT_READY'};
-     // A click consumes this attempt. Observe a new
-     // user turn in this conversation once, without comparing rendered text.
-     for(let i=0;i<48;i++){
-       if(!current()||state.epoch!==b.epoch||url()!==orig)return {code:'CHANGED'};
+     // One click only. A different user turn cannot confirm this report.
+     const end=Math.min(m.until,Date.now()+45000);
+     let sawTurn=false, matched=false;
+     while(Date.now()<end){
+       if(!current()||state.epoch!==b.epoch||url()!==orig||room()!==b.room||
+          state.job!==m.job||state.claim!==m.digest)return {code:'CHANGED'};
        const posted=ctbFindNewGptUserTurn(x.source.prev,latest());
-       if(posted)return {code:'OBSERVED',uid:A.idOf(posted)};
+       if(posted){
+         sawTurn=true;
+         if(ctbGptPostedInlineMatches(posted,expected)){
+           matched=true;
+           if(answers90(posted).length||chatgpt_isStreaming())
+             return {code:'OBSERVED',uid:A.idOf(posted)};
+         }
+       }
        await sleep(250);
      }
-     return {code:'NO_NEW_TURN'};
+     return {code:matched?'ANSWER_NOT_STARTED':sawTurn?'BODY_UNCONFIRMED':'NO_NEW_TURN'};
    }finally{
      clearInterval(notice55);
      for(const type of events)document.removeEventListener(type,watch,true);
@@ -13006,6 +13040,7 @@ const direct44=(()=>{
     if(m?.action!=='directTab44'||s.id!==chrome.runtime.id||s.tab)return;
     (async()=>{
       if(!Number.isSafeInteger(m.until)||m.until<Date.now()||m.until>Date.now()+(m.op==='post'?200000:55000))return {code:'EXPIRED'};
+      if(m.op==='checkPosted90')return checkPosted90(m);
       const returning=m.op==='post'||(m.op==='check'&&state?.job);
       const info={};
       const x=returning?replyTarget54(m):await scan(m,info);

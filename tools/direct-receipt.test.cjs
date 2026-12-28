@@ -1,0 +1,38 @@
+// Run only extracted page checks in an isolated fake conversation.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const file = process.argv[2] || require('node:path').join(__dirname,'../content.js');
+const src = fs.readFileSync(file,'utf8');
+function section(start,end){
+  const a=src.indexOf(start), b=src.indexOf(end,a);
+  assert(a>=0 && b>a);
+  return src.slice(a,b);
+}
+const test = Function('o',`
+  let now=0;
+  const Date={now:()=>now}, sleep=async ms=>{now+=ms};
+  const entry={message:{isConnected:true,pos:2}}, expected='report';
+  const document={hidden:true,querySelectorAll:selector=>selector.includes(o.selector)?
+    [{textContent:'answer',pos:o.before?1:3}]:[]};
+  const A={after:(a,b)=>a.pos<b.pos,visible:()=>true,idOf:()=>1};
+  const state={epoch:1,job:'job',claim:'checksum'}, b={epoch:1,room:'origin'};
+  const current=()=>true, orig='url',url=()=>orig,room=()=>o.switched?'other':'origin';
+  const m={until:190000,job:state.job,digest:state.claim};
+  const x={source:{}}, latest=()=>({}),ctbFindNewGptUserTurn=()=>o.missing?null:entry;
+  const ctbGptPostedInlineMatches=(e,t)=>e===entry&&t===expected&&!o.mismatch;
+  const chatgpt_isStreaming=()=>!!o.streaming;
+  ${section(' const assistantSelector90=', ' // Never return text,')}
+  return (async()=>{${section('     // One click only.', '   }finally{')}})();
+`);
+(async()=>{
+  for(const selector of ['data-turn=', 'data-message-author-role=', 'data-conversation-role=', 'data-chatgpt-search-unit-key']){
+    assert.equal((await test({selector})).code,'OBSERVED');
+  }
+  for(const [opts,code] of [
+    [{switched:true},'CHANGED'],[{missing:true},'NO_NEW_TURN'],
+    [{mismatch:true,streaming:true},'BODY_UNCONFIRMED'],
+    [{selector:'data-turn=',before:true},'ANSWER_NOT_STARTED'],
+    [{},'ANSWER_NOT_STARTED'],[{streaming:true},'OBSERVED']
+  ]) assert.equal((await test(opts)).code,code);
+  console.log('10 receipt scenarios passed');
+})();

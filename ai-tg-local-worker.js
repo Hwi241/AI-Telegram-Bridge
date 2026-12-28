@@ -3,7 +3,7 @@
   'use strict';
   const ids = chrome.runtime.getManifest().externally_connectable?.ids;
   const controller = Array.isArray(ids) && ids.length === 1 && /^[a-p]{32}$/.test(ids[0]) ? ids[0] : null;
-  const release='c88f1917c1dfee6594963c33c7b379e21e57c6a583cd04546d654accfa92eb38', boot=crypto.randomUUID();
+  const release='0a32e19571e96ecbad723f7a7f62cb6ff18dd5f14ea5de23d8c63bd34ac8c2da', boot=crypto.randomUUID();
   const active = new Set(['sending','awaiting_job','awaiting_result','collecting_result',
     'delivering','awaiting_gpt','chain_dispatching']);
   let healthy=false, reloading=false;
@@ -531,6 +531,7 @@ function makeRooms50({chrome,K,locked,uuid=()=>crypto.randomUUID(),now=Date.now}
           m.job+(success?' 회신 확인':' '+({
             PASTE_BLOCKED:'입력 중단',PASTE_EMPTY:'붙여넣기 실패',BUTTON_NOT_READY:'보내기 버튼 대기 만료',
             TAB_CHANGED:'탭 확인 실패',USER_EDIT:'직접 입력 감지',CLICK_ERROR:'버튼 클릭 오류',
+            ANSWER_NOT_STARTED:'본문 일치·답변 시작 미확인',BODY_UNCONFIRMED:'전송 본문 미확인',
             NO_NEW_TURN:'전송 후 확인 불가',GUARD_HOLD:'전송 전 상태 변경'
           }[reason]||'회신 미확인')));
       }
@@ -724,6 +725,14 @@ function chatgpt_getComposerForm(input) {
         if(data)for(const k of 'at stage last result waitReason ms bytes length lines hidden focus modal streaming dispatched prevented inputs immediate peak chars firstTextMs files uploading filesSeen button readySeen clicks verify sameRoom sameEditor jobMatch fallback inputMs buttonMs sampleError'.split(' ')){
           const v=data[k];
           if(Number.isSafeInteger(v)||['stage','last','result','waitReason','button'].includes(k)&&tag(v)!=='NONE')trace[k]=v;
+        }
+        if(K.binding(rec?.b)&&K.hex(rec.digest)){
+          const t=await find(rec.b.room);
+          if(t){
+            const result=await tabCall(t,'checkPosted90',rec.b,{digest:rec.digest});
+            trace.posted=tag(result?.code);
+            trace.active=+t.active;
+          }
         }
         return {code:'TRACE75',receipt:tag(rec?.code),reason:tag(rec?.reason),trace};
       }
