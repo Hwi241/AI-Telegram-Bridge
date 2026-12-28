@@ -6,7 +6,7 @@ window.__AI_TELEGRAM_BRIDGE_CONTENT_LOADED__ = true;
 
 // content.js v5.0
 // Claude, ChatGPT, Gemini, Telegram 범용 지원
-const CTB_RUNTIME_BUILD = '090-11';
+const CTB_RUNTIME_BUILD = '090-13';
 const ctbTelegramRefreshDocumentId =
   Math.random().toString(36).slice(2) +
   Date.now().toString(36);
@@ -12530,14 +12530,35 @@ const direct44=(()=>{
    return Array.from(document.querySelectorAll(assistantSelector90)).filter(a=>
      A.after(entry.message,a)&&(!next||A.after(a,next))&&A.visible(a)&&a.textContent.trim());
  }
+ // ChatGPT can render paired backticks as inline code in user turns.
+ // Reconstruct only those delimiters, without touching the live message.
+ function inlineSource90(body){
+   if(!body.querySelector('code'))return '';
+   const copy=body.cloneNode(true);
+   for(const code of copy.querySelectorAll('code')){
+     if(code.closest('pre,[hidden],[aria-hidden="true"],[inert],[data-markdown-copy="exclude"]'))continue;
+     const value=chatgpt_readCodeNodeText(code);
+     if(value&&!/[`\r\n]/.test(value))code.replaceWith('`'+value+'`');
+   }
+   return chatgpt_readCodeNodeText(copy);
+ }
+ function postedBody90(node){
+   return node.querySelector('[data-markdown-text-style="user-message"],.whitespace-pre-wrap,[data-testid="user-message"]')||node;
+ }
+ function matchesReport90(entry,expected){
+   if(ctbGptPostedInlineMatches(entry,expected))return true;
+   if(!entry.message?.isConnected||!expected.includes('`'))return false;
+   const source=inlineSource90(postedBody90(entry.message));
+   return !!source&&chatgpt_getComparableText(source)===chatgpt_getComparableText(expected);
+ }
  // Never return text, conversation ids or the stored digest in diagnostics.
  async function checkPosted90(m){
    if(m.room!==room()||!K.hex(m.digest))return {code:'WRONG_ROOM'};
    const entries=latest().entries;
-   for(const entry of entries.slice(-6).reverse()){
+   for(const entry of entries.slice(-12).reverse()){
      const node=entry.message;
-     const body=node.querySelector('[data-markdown-text-style="user-message"],.whitespace-pre-wrap,[data-testid="user-message"]')||node;
-     for(const text of new Set([body.innerText,body.textContent,chatgpt_readCodeNodeText(body)])){
+     const body=postedBody90(node);
+     for(const text of new Set([body.innerText,body.textContent,chatgpt_readCodeNodeText(body),inlineSource90(body)])){
        if(!text||await A.hash(K.normalizeReply(text))!==m.digest)continue;
        if(m.room!==room()||!node.isConnected)return {code:'CHANGED'};
        const next=entries[entries.indexOf(entry)+1]?.message;
@@ -13019,7 +13040,7 @@ const direct44=(()=>{
        const posted=ctbFindNewGptUserTurn(x.source.prev,latest());
        if(posted){
          sawTurn=true;
-         if(ctbGptPostedInlineMatches(posted,expected)){
+         if(matchesReport90(posted,expected)){
            matched=true;
            if(answers90(posted).length||chatgpt_isStreaming())
              return {code:'OBSERVED',uid:A.idOf(posted)};

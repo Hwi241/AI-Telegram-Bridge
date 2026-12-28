@@ -36,3 +36,25 @@ const test = Function('o',`
   ]) assert.equal((await test(opts)).code,code);
   console.log('10 receipt scenarios passed');
 })();
+
+// Inline formatting must preserve all non-formatting characters.
+const matches=Function('ctbGptPostedInlineMatches','chatgpt_getComparableText','chatgpt_readCodeNodeText',
+  section(' function inlineSource90(', ' // Never return text,')+'return matchesReport90;'
+)(()=>false,s=>s.trim().replace(/\s+/g,' '),n=>n.textContent);
+function rendered(pre=false){
+  const body={isConnected:true,querySelector:q=>q==='code'?{}:null,
+    cloneNode(){
+      const values=['a.js','b.js','c.js'];
+      return {get textContent(){return 'Result '+values.join(' ')+' done'},
+        querySelectorAll:()=>values.map((textContent,i)=>({textContent,
+          closest:()=>pre,replaceWith:s=>{values[i]=s}}))};
+    }};
+  return {message:body};
+}
+const report='Result \x60a.js\x60 \x60b.js\x60 \x60c.js\x60 done';
+assert(matches(rendered(),report));
+assert(!matches(rendered(true),report));
+assert(!matches(rendered(),report.replace('b.js','d.js')));
+assert(!matches(rendered(),report.replace(' done','')));
+assert(!matches(rendered(),report.replaceAll('\x60','')));
+console.log('5 inline code scenarios passed');
