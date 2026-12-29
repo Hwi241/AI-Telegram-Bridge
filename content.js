@@ -6,7 +6,7 @@ window.__AI_TELEGRAM_BRIDGE_CONTENT_LOADED__ = true;
 
 // content.js v5.0
 // Claude, ChatGPT, Gemini, Telegram 범용 지원
-const CTB_RUNTIME_BUILD = '090-13';
+const CTB_RUNTIME_BUILD = '090-16';
 const ctbTelegramRefreshDocumentId =
   Math.random().toString(36).slice(2) +
   Date.now().toString(36);
@@ -4215,6 +4215,7 @@ async function chatgpt_sendDirect63(input,text,options) {
  const received=Date.now();
  if(received>=inputEnd)return blocked('INPUT_TIMEOUT');
  const buttonEnd=Math.min(options.until63,received+60000);
+ let checks=0;
  trace?.inputDone(received-start);
  while(Date.now()<buttonEnd){
    if(!guard())return blocked('GUARD_HOLD');
@@ -4222,9 +4223,14 @@ async function chatgpt_sendDirect63(input,text,options) {
    if(!ready()){await pause();continue}
    trace?.buttonReady(Date.now()-received);
    trace?.record('VERIFY');
-   const verified=await Promise.race([options.verifyTab44(),new Promise(resolve=>setTimeout(()=>resolve(false),3500))]).catch(()=>false);
-   trace?.verified(verified);
-   if(!verified)return blocked('TAB_CHANGED');
+   // Verification is read-only. Retry it before the sole click, never the click.
+   const result=await Promise.race([options.verifyTab44(),new Promise(resolve=>setTimeout(()=>resolve('VERIFY_TIMEOUT'),3500))]).catch(()=>'VERIFY_ERROR');
+   checks++;trace?.verified(result,checks);
+   if(result!=='OK'){
+     if(!guard()||!matches())return blocked('INPUT_CHANGED');
+     if(checks>=5)return blocked(result);
+     await pause();continue;
+   }
    if(!guard()||!matches())return blocked('INPUT_CHANGED');
    const button=ready();
    if(!button){await pause();continue}
@@ -12492,7 +12498,38 @@ const direct44=(()=>{
    active73=Date.now();
    due73=active73+fast73;
  }
+ // Only automatic scans of an existing conversation can recover a missing page.
+ let blankSince90=null, blankLast90=0, blankCount90=0;
+ function recoverBlank90(m){
+   const now=Date.now();
+   const reset=()=>{blankSince90=null;blankCount90=0};
+   if(!room()||m.room!==room()||!idle(m.epoch)||state.pending||state.job||state.claim||
+      installing||legacyBusy49()||document.readyState!=='complete'||!navigator.onLine||
+      ctbReadAutoReturnInputState(url()).state!=='missing'||
+      Array.from(document.querySelectorAll('[role="dialog"],dialog[open],[role="menu"],[aria-modal="true"],[data-uploading],'+
+        CHATGPT_ATTACHMENT_REMOVE_SELECTOR+','+CHATGPT_ATTACHMENT_TILE_SELECTOR)).some(chatgpt_isVisible)||
+      Array.from(document.querySelectorAll('input[type=file]')).some(f=>f.files?.length)||
+      Array.from(document.querySelectorAll('textarea,#prompt-textarea,[contenteditable=true],[role=textbox],input[type=text],input[type=search]'))
+        .some(el=>el===document.activeElement||el.value||el.textContent?.trim()||el.querySelector('img,video,audio,[data-mention]'))){
+     reset();return false;
+   }
+   if(blankSince90===null||now-blankLast90>75000||now<blankLast90){
+     blankSince90=now;blankCount90=0;
+   }
+   blankLast90=now;
+   if(++blankCount90<3||now-blankSince90<60000||Date.now()>=m.until)return true;
+   // Persist the limit across reloads, separately for each conversation in this tab.
+   try{
+     const key='ctb.blank90.'+m.room;
+     if(Number(sessionStorage.getItem(key))>now)return true;
+     sessionStorage.setItem(key,String(now+15*60*1000));
+   }catch{return true}
+   reset();
+   location.reload();
+   return true;
+ }
  function resume73(){
+   blankSince90=null;blankCount90=0;
    activity72();
    user73='';
    if(!room())return;
@@ -12545,9 +12582,23 @@ const direct44=(()=>{
  function postedBody90(node){
    return node.querySelector('[data-markdown-text-style="user-message"],.whitespace-pre-wrap,[data-testid="user-message"]')||node;
  }
+ // A whole fenced report may render as a single code viewer.
+ function fenced90(node){
+   const selector='[data-markdown-copy="code-block"],[id="code-block-viewer"],pre,.cm-content';
+   const blocks=Array.from(node.querySelectorAll?.(selector)||[]).filter(n=>!n.parentElement?.closest(selector));
+   if(blocks.length!==1)return [];
+   const block=blocks[0];
+   if(block.querySelector('.cm-gap,.cm-virtualGap,.cm-foldPlaceholder,[data-truncated="true"]'))return [];
+   const lines=Array.from(block.querySelectorAll('.cm-line'),l=>l.textContent);
+   const text=lines.length?lines.join('\n'):chatgpt_extractCodeText(block);
+   if(!text?.trim())return [];
+   const fence=String.fromCharCode(96).repeat(3);
+   return ['text','','plaintext','markdown','md'].map(lang=>fence+lang+'\n'+text.replace(/\n+$/,'')+'\n'+fence);
+ }
  function matchesReport90(entry,expected){
    if(ctbGptPostedInlineMatches(entry,expected))return true;
    if(!entry.message?.isConnected||!expected.includes('`'))return false;
+   if(expected.startsWith('```')&&fenced90(entry.message).some(t=>K.normalizeReply(t)===K.normalizeReply(expected)))return true;
    const source=inlineSource90(postedBody90(entry.message));
    return !!source&&chatgpt_getComparableText(source)===chatgpt_getComparableText(expected);
  }
@@ -12558,7 +12609,7 @@ const direct44=(()=>{
    for(const entry of entries.slice(-12).reverse()){
      const node=entry.message;
      const body=postedBody90(node);
-     for(const text of new Set([body.innerText,body.textContent,chatgpt_readCodeNodeText(body),inlineSource90(body)])){
+     for(const text of new Set([body.innerText,body.textContent,chatgpt_readCodeNodeText(body),inlineSource90(body),...fenced90(node)])){
        if(!text||await A.hash(K.normalizeReply(text))!==m.digest)continue;
        if(m.room!==room()||!node.isConnected)return {code:'CHANGED'};
        const next=entries[entries.indexOf(entry)+1]?.message;
@@ -12567,7 +12618,8 @@ const direct44=(()=>{
        return {code:next?'MATCH_PAST':'MATCH_WAIT_ANSWER'};
      }
    }
-   return {code:'NOT_IN_RECENT_TURNS'};
+   const last=entries.at(-1)?.message;
+   return {code:'NOT_IN_RECENT_TURNS',shape:last?[last.textContent.length,last.innerText?.length||0,...['pre','code','.cm-line','.cm-gap','[data-markdown-copy="code-block"]'].map(t=>last.querySelectorAll(t).length),fenced90(last)[0]?.length||0]:[]};
  }
  // Inspection only. Never return page text, identifiers or credentials.
  function inspectRun90(m,reasonCode){
@@ -12618,6 +12670,7 @@ const direct44=(()=>{
  function source(info={}){
    const stop=code=>{info.reason=code;return null};
    const entries=latest().entries;
+   info.noTurns=entries.length===0;
    info.uid=A.idOf(entries.at(-1))||'';
    const marker=entries.findIndex(e=>A.idOf(e)===state.seen);
    const first=entries.findIndex(e=>A.idOf(e)===state.firstUid);
@@ -12645,7 +12698,7 @@ const direct44=(()=>{
      const aid=answer46({assistant,turn},root,uid);
      if(!aid)return stop('NO_ANSWER_ID');
      // A completed answer permits idle refresh even after its user turn changes.
-     if(aid===state.base)return stop('ALREADY_HANDLED');
+     if(aid===state.base&&!info.recover)return stop('ALREADY_HANDLED');
      if(Object.keys(parsed.expected).length && user!==entries.at(-1))return stop('OLD_HEADER');
      return {uid,aid,text,parsed};
    }
@@ -12861,7 +12914,9 @@ const direct44=(()=>{
      !ctbChainWatcher.sending&&!chatgpt_isStreaming()&&window.top===window;
  }
  async function scan(m,info){
+
    if(!idle(m.epoch)||m.room!==room()){
+     if(m.op==='scan')blankSince90=null;
      if(m.op==='scan'&&current()&&!state.unset&&chatgpt_isStreaming())activity72();
      return null;
    }
@@ -12873,6 +12928,8 @@ const direct44=(()=>{
    }
    const a=source(info);
    if(m.op==='scan'){
+     if(info.noTurns&&recoverBlank90(m))return null;
+     blankSince90=null;
      if(a)activity72();
      else idleRefresh72(m,info);
    }
@@ -12971,7 +13028,7 @@ const direct44=(()=>{
      inputDone(ms){d.inputMs=ms;record('WAIT_BUTTON')},
      buttonReady(ms){d.readySeen=1;d.buttonMs=ms},
      buttonTimeout(ms){d.buttonMs=ms},
-     verified(ok){d.verify=+!!ok},
+     verified(result,count){d.verify=+(result==='OK');d.checks=count;if(!d.verify)d.verifyReason=result},
      paste(e){d.dispatched=+!!e;d.prevented=+!!e?.defaultPrevented},
      sample(n,ready){
        if(ready)d.readySeen=1;
@@ -13009,7 +13066,7 @@ const direct44=(()=>{
    const insert78=fn=>{inserting78=true;try{return fn()}finally{inserting78=false}};
    const events=['beforeinput','input','paste','compositionstart','drop'];
    const guard=()=>{
-     if(touched||!idle(b.epoch)||Date.now()>m.until||url()!==orig||state.claim!==m.digest||state.job!==m.job||
+     if((m.recover&&A.idOf(latest().last)!==b.uid)||touched||!idle(b.epoch)||Date.now()>m.until||url()!==orig||state.claim!==m.digest||state.job!==m.job||
         !K.equal(state.pending,b)||chatgpt_getInputEl()!==input)return false;
      const at=chatgpt_getAttachmentState(input);
      return !at.busy&&!at.count;
@@ -13025,7 +13082,7 @@ const direct44=(()=>{
    try{
      const verifyTab44=async()=>{
        const r=await chrome.runtime.sendMessage({action:'directFinal44',job:m.job,b,digest:m.digest});
-       return r?.ok===true&&guard();
+       return r?.ok===true?'OK':r?.reason||'VERIFY_NO_REPLY';
      };
      const receipt=await chatgpt_pasteInput(expected,true,orig,{
        autoReturn:true,guard44:guard,verifyTab44,pasted63,insert78,beforeClick82:()=>{attempt.clicked=true},trace75:trace,until63:m.until,notice63:()=>checkNotice55(m)
@@ -13062,6 +13119,13 @@ const direct44=(()=>{
     (async()=>{
       if(!Number.isSafeInteger(m.until)||m.until<Date.now()||m.until>Date.now()+(m.op==='post'?200000:55000))return {code:'EXPIRED'};
       if(m.op==='checkPosted90')return checkPosted90(m);
+      if(m.recover){
+        if(!idle(m.epoch)||room()!==m.room||!clean()||!K.binding(m.b))return {code:'WAIT'};
+        const a=source({recover:true});
+        if(!a||a.uid!==m.b.uid||a.aid!==m.b.aid||await A.hash(a.text)!==m.b.hash||
+           A.idOf(latest().last)!==a.uid)return {code:'CHANGED'};
+        if(m.op==='recoverCheck')return {code:'READY'};
+      }
       const returning=m.op==='post'||(m.op==='check'&&state?.job);
       const info={};
       const x=returning?replyTarget54(m):await scan(m,info);

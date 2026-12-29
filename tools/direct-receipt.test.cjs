@@ -58,3 +58,23 @@ assert(!matches(rendered(),report.replace('b.js','d.js')));
 assert(!matches(rendered(),report.replace(' done','')));
 assert(!matches(rendered(),report.replaceAll('\x60','')));
 console.log('5 inline code scenarios passed');
+
+const send=Function('chatgpt_pasteAutoReturnOnce','ctbAutoReturnText','chatgpt_findSendButton',
+  'chatgpt_getComposerForm','setTimeout','return '+section('async function chatgpt_sendDirect63(', 'async function chatgpt_pasteInput('));
+(async()=>{
+  for(const [failures,edit,expectedClicks,expectedChecks] of [[0,false,1,1],[2,false,1,3],[6,false,0,5],[1,true,0,1]]){
+    let clicks=0,checks=0,pastes=0;
+    const run=send(()=>++pastes,()=>edit&&checks?'changed':'body',()=>({click(){clicks++}}),()=>null,
+      (fn,ms)=>{if(ms<3500)queueMicrotask(fn)});
+    const res=await run({},'body',{guard44:()=>true,notice63:()=>false,until63:Date.now()+60000,
+      pasted63(){},verifyTab44:async()=>++checks<=failures?'VERIFY_TAB':'OK'});
+    assert.equal(clicks,expectedClicks);assert.equal(checks,expectedChecks);
+    assert.equal(pastes,1);assert.equal(res.sent,!!expectedClicks);
+  }
+  console.log('4 pre-click verification scenarios passed');
+})();
+const fenceTest=Function('chatgpt_extractCodeText',section(' function fenced90(', ' function matchesReport90(')+'return fenced90;')(()=> 'one\ntwo\n');
+const block={querySelector:()=>null,querySelectorAll:()=>[]};
+assert(fenceTest({querySelectorAll:()=>[block]}).includes('\x60\x60\x60text\none\ntwo\n\x60\x60\x60'));
+assert.deepEqual(fenceTest({querySelectorAll:()=>[block,block]}),[]);
+assert.deepEqual(fenceTest({querySelectorAll:()=>[{querySelector:()=>true}]}),[]);

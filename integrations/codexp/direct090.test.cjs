@@ -4,10 +4,6 @@ const src=fs.readFileSync(process.argv[2],'utf8');
 const extract=name=>src.match(new RegExp('function '+name+'\\([\\s\\S]*?\\n}'))[0];
 const [route,K]=Function('path','DEFAULT_WORKDIR',extract('directProject61')+'\n'+extract('isPathInsideRoot')+'\n'+extract('makeDirectKit44')+';return [directProject61,makeDirectKit44()]')(path,'/demo/alpha');
 const reg={alpha:'/demo/alpha',beta:'/demo/beta'};
-const choose=text=>route('프로젝트: alpha\n'+text,'beta',reg);
-for(const text of ['작업 내용\n  repository: makeRepo(),','  repository: x.make({','cd alpha/sub','프로젝트: alpha','비교 대상:\n- beta'])assert.equal(choose(text).project,'alpha');
-for(const text of ['## 참고\n참고 문구\n\n작업 프로젝트: beta','cd /demo/beta','프로젝트: beta'])assert.equal(choose(text).code,'PROJECT_CONFLICT');
-for(const text of ['cd ../beta','cd x && exit','프로젝트: missing'])assert.equal(choose(text).code,'PROJECT_UNKNOWN');
 assert.equal(K.parse('/run\n프로젝트: alpha\n\n[110-10] test\n실행해').stage,'110-10');
 assert.equal(K.parse('/run\n작업 설명\n[example]\n실행해').stage,'RUN');
 assert.equal(K.parse('/run\n설명'),null);
@@ -32,7 +28,7 @@ async function test(out){
     assert.equal(++busy,1);await new Promise(setImmediate);busy--;ops.push(op);return{code:response[op]||'EMPTY'};
   }});
   await Promise.all([c.tick(),c.rooms({}),c.rooms({})]);
-  const bad=packet('missing');await c.submit(bad);await c.submit(bad);assert.equal(alerts.length,1);assert.equal(queue.length,0);
+  const bad=packet('missing');bad.b.project='unassigned';await c.submit(bad);await c.submit(bad);assert.equal(alerts.length,1);assert.equal(queue.length,0);
   const tagged=model=>{
     const a=packet();
     const raw='/run\n[TEST] instruction\nCODEX_MODEL: '+model+'\nCODEX_SPEED: medium\n프로젝트: alpha\n실행해';

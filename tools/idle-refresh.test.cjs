@@ -59,3 +59,52 @@ assert.deepEqual(run({text,answer:''}), ['NO_ANSWER_ID',0,false,480000]);
 assert.deepEqual(run({text,answer,fresh:true}), [undefined,0,true,0]);
 assert.deepEqual(run({cadence:true}), [3600000,180000]);
 console.log('7 idle refresh scenarios passed');
+
+// Exercise the real scan path with a missing page and a per-tab session store.
+const blank=Function('o','store',code+'\n'+section(' async function scan(m,info){',' // After registration')+`
+  let now=1000, reloads=0;
+  const Date={now:()=>now},location={reload:()=>reloads++};
+  const sessionStorage={getItem:k=>store.get(k),setItem:(k,v)=>{
+    if(o.storageError)throw Error('blocked');store.set(k,v);
+  }};
+  const state={job:o.job,claim:o.claim,pending:o.pending},K=makeDirectKit44();
+  const current=()=>true,chatgpt_isStreaming=()=>!!o.streaming;
+  const idle=()=>!o.streaming,room=()=>o.room||'room',url=()=>'',follow68=()=>false;
+  const installing=false,legacyBusy49=()=>false,navigator={onLine:!o.offline};
+  const latest=()=>({entries:o.turn?[{id:'a'}]:[]}),A={idOf:e=>e?.id};
+  const ctbReadAutoReturnInputState=()=>({state:o.input||'missing'});
+  const CHATGPT_ATTACHMENT_REMOVE_SELECTOR='remove',CHATGPT_ATTACHMENT_TILE_SELECTOR='attachment';
+  const chatgpt_isVisible=()=>true, clean=()=>false;
+  const document={readyState:o.loading?'loading':'complete',querySelectorAll(q){
+    if(q.startsWith('[role="dialog"]')&&o.modal)return [{}];
+    if(q.startsWith('textarea')&&o.draft)return [{value:'draft'}];
+    if(q==='input[type=file]'&&o.file)return [{files:[1]}];
+    return [];
+  }};
+  return async (at,op='scan')=>{
+    now=at+1000;
+    await scan({op,room:room(),until:now+4500},{});
+    return reloads;
+  };
+`);
+(async()=>{
+  const store=new Map(), check=blank({},store);
+  assert.equal(await check(0),0);
+  assert.equal(await check(30000),0);
+  assert.equal(await check(60000),1);
+  const again=blank({},store);
+  for(const t of [65000,95000,125000])assert.equal(await again(t),0);
+  for(const t of [900000,930000,960000])await again(t);
+  assert.equal(await again(961000),1);
+  for(const flag of ['turn','job','pending','claim','file','draft','streaming','modal','offline','loading','storageError','input']){
+    const test=blank({[flag]:true},new Map());
+    for(const t of [0,30000,60000])assert.equal(await test(t),0,flag);
+  }
+  const opts={}, interrupted=blank(opts,new Map());
+  await interrupted(0);await interrupted(30000);opts.turn=true;
+  await interrupted(45000);opts.turn=false;
+  assert.equal(await interrupted(60000),0);
+  const probe=blank({},new Map());
+  for(const t of [0,30000,60000])assert.equal(await probe(t,'inspect60'),0);
+  console.log('Blank-tab recovery, cooldown and safety checks passed');
+})();

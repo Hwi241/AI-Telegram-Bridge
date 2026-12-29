@@ -16,6 +16,7 @@ git apply "$patch_dir/routing-impact.patch"
 sed "s|@HOME@|$HOME|g" "$patch_dir/direct-090-5.patch.in" > direct.patch
 git apply --unidiff-zero --check direct.patch
 git apply --unidiff-zero direct.patch
+git apply "$patch_dir/run-routing.patch"
 node --check bridge.mjs
 node "$patch_dir/routing-impact.test.cjs" bridge.mjs
 node "$patch_dir/direct090.test.cjs" bridge.mjs
@@ -27,3 +28,7 @@ SSH 연결 정보가 들어 있는 문맥 한 곳을 제외해 두 번째 패치
 ## 재시작 도구
 
 `restart-controller.py`는 Linux에서 기존 감시 프로세스가 관리하는 컨트롤러를 한 번 재시작하는 운영 도구입니다. 인수 순서는 컨트롤러 PID, 감시 프로세스 PID, 마지막 보고 완료 작업 ID, 설치된 bridge.mjs의 SHA-256입니다. 대기열과 회신 상태, 실행 파일 및 프로세스를 확인하고 조건이 맞으면 SIGTERM을 보냅니다. 테스트나 확장 설치 과정에서는 실행하지 않습니다.
+
+## RUN 프로젝트 선택
+
+RUN 전체에서 대소문자 구분 없이 등록명을 검색합니다. 같은 이름이 반복돼도 한 번만 셉니다. 참고 문구와 예시를 포함해 서로 다른 등록명이 나오면 접수를 보류하고 텔레그램으로 안내합니다. 등록명이 없으면 기존 별칭과 작업 경로를 확인하고, 단서가 없으면 같은 대화의 이전 프로젝트를 사용합니다. 이력도 없으면 프로젝트를 지정해 달라고 안내합니다.

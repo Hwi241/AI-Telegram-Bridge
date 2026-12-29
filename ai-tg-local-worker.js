@@ -3,7 +3,7 @@
   'use strict';
   const ids = chrome.runtime.getManifest().externally_connectable?.ids;
   const controller = Array.isArray(ids) && ids.length === 1 && /^[a-p]{32}$/.test(ids[0]) ? ids[0] : null;
-  const release='05f6299a06ecc733e8c011faa1abaeb16595f4fe0c43a5c3b036635665862478', boot=crypto.randomUUID();
+  const release='4cae902eb85a21fe12f98f08f8f6b52ceb51ac327e6491fd052a1aacb1db67a6', boot=crypto.randomUUID();
   const active = new Set(['sending','awaiting_job','awaiting_result','collecting_result',
     'delivering','awaiting_gpt','chain_dispatching']);
   let healthy=false, reloading=false;
@@ -486,8 +486,10 @@ function makeRooms50({chrome,K,locked,uuid=()=>crypto.randomUUID(),now=Date.now}
           const ok=!!(healthy&&!reloading&&sending&&st?.on&&!st.hold&&K.equal(st.pending,m.b)&&
             st.epoch===m.b.epoch&&st.job===m.job&&st.claim===m.digest&&once?.code==='IN_FLIGHT'&&
             once.digest===m.digest&&K.equal(once.b,m.b)&&(await find(m.b.room))?.id===s.tab.id);
-          return {ok};
-        })().then(reply,()=>reply({ok:false}));return true;
+          return ok?{ok}:{ok,reason:!healthy||reloading||!sending?'VERIFY_WORKER':
+            !st?.on||st.hold||!K.equal(st.pending,m.b)||st.job!==m.job||st.claim!==m.digest?'VERIFY_STATE':
+            once?.code!=='IN_FLIGHT'||once.digest!==m.digest||!K.equal(once.b,m.b)?'VERIFY_CLAIM':'VERIFY_TAB'};
+        })().then(reply,()=>reply({ok:false,reason:'VERIFY_ERROR'}));return true;
       }
       if(m?.action==='directDefault49'){
         if(s.id!==chrome.runtime.id||s.frameId!==0||!s.tab||s.tab.incognito||
@@ -722,15 +724,16 @@ function chatgpt_getComposerForm(input) {
         const rec=await read('ctb.once44.'+m.job),data=await read('ctb.trace75.'+m.job);
         const tag=v=>typeof v==='string'&&/^[A-Z_]{1,36}$/.test(v)?v:'NONE';
         const trace={};
-        if(data)for(const k of 'at stage last result waitReason ms bytes length lines hidden focus modal streaming dispatched prevented inputs immediate peak chars firstTextMs files uploading filesSeen button readySeen clicks verify sameRoom sameEditor jobMatch fallback inputMs buttonMs sampleError'.split(' ')){
+        if(data)for(const k of 'at stage last result waitReason ms bytes length lines hidden focus modal streaming dispatched prevented inputs immediate peak chars firstTextMs files uploading filesSeen button readySeen clicks verify checks verifyReason sameRoom sameEditor jobMatch fallback inputMs buttonMs sampleError'.split(' ')){
           const v=data[k];
-          if(Number.isSafeInteger(v)||['stage','last','result','waitReason','button'].includes(k)&&tag(v)!=='NONE')trace[k]=v;
+          if(Number.isSafeInteger(v)||['stage','last','result','waitReason','verifyReason','button'].includes(k)&&tag(v)!=='NONE')trace[k]=v;
         }
         if(K.binding(rec?.b)&&K.hex(rec.digest)){
           const t=await find(rec.b.room);
           if(t){
             const result=await tabCall(t,'checkPosted90',rec.b,{digest:rec.digest});
             trace.posted=tag(result?.code);
+            if(Array.isArray(result?.shape)&&result.shape.every(Number.isSafeInteger))trace.shape=result.shape.slice(0,8);
             trace.active=+t.active;
           }
         }
@@ -783,7 +786,16 @@ function chatgpt_getComposerForm(input) {
         await write(b.room,waiting57(b,m.job+' 중단'));
         return {code:'LINKED'};
       }
-      if(!K.eligible(s,b)||s.claim)return hold();
+      // A manual recovery can only resume a proven pre-click failure once.
+      const recover=m.op==='resumeUnclicked'&&K.job(m.job)&&K.hex(m.digest);
+      if(recover){
+        const rec=await read('ctb.once44.'+m.job),d=await read('ctb.trace75.'+m.job);
+        if(rec?.code!=='HOLD'||rec.reason!=='TAB_CHANGED'||rec.recovered||
+           rec.digest!==m.digest||!K.equal(rec.b,b)||d?.stage!=='END'||d.result!==rec.reason||
+           d.last!=='VERIFY'||d.clicks!==0||d.verify!==0||d.chars!==0||
+           s.job||s.hold||s.pending||s.base!==b.aid||s.seen!==b.uid)return hold();
+      }else if(!K.eligible(s,b))return hold();
+      if(s.claim)return hold();
       if(m.op==='link'){
         if(!K.equal(s.pending,b)||!K.job(m.job)||s.job&&s.job!==m.job)return hold();
         await write(b.room,{...s,job:m.job,status:m.job+' 진행 중'});
@@ -791,28 +803,28 @@ function chatgpt_getComposerForm(input) {
       }
       const t=await find(b.room);if(!t)return {code:'WAIT'};
       if(await busy(b.room))return {code:'WAIT'};
-      const checked=await tabCall(t,'check',s,{b});
-      if(checked?.code!=='READY'||!K.equal(checked.b,b)||(await find(b.room))?.id!==t.id)return {code:'WAIT'};
+      const checked=await tabCall(t,recover?'recoverCheck':'check',s,{b,recover});
+      if(checked?.code!=='READY'||(!recover&&!K.equal(checked.b,b))||(await find(b.room))?.id!==t.id)return {code:'WAIT'};
       if(m.op==='bind'){
         if(s.job)return hold();
         await write(b.room,{...s,pending:K.route(b),project:b.project,status:'등록 확인 중'});
         return {code:'BOUND'};
       }
-      if(!K.job(m.job)||s.job!==m.job||!K.equal(b,s.pending)||!K.hex(m.digest))return hold();
+      if(!K.job(m.job)||(!recover&&(s.job!==m.job||!K.equal(b,s.pending)))||!K.hex(m.digest))return hold();
       const k='ctb.once44.'+m.job;
-      if(await read(k))return {code:'CLAIMED'};
+      if(!recover&&await read(k))return {code:'CLAIMED'};
       if(m.op==='ready')return {code:'READY'};
-      if(m.op!=='post')return hold();
+      if(!recover&&m.op!=='post')return hold();
       const temp='d44parts.'+m.job;
       const item=(await session.get(temp))[temp];await session.remove(temp);
       if(!item||item.parts.length!==m.count||item.digest!==m.digest||Date.now()-item.t>90000)return hold();
       const text=decode(item.parts.join(''));
       const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text))),x=>x.toString(16).padStart(2,'0')).join('');
       if(!K.report(text)||hash!==m.digest||(await find(b.room))?.id!==t.id)return hold();
-      const rec={b:K.route(b),digest:m.digest,code:'IN_FLIGHT'};
-      await local.set({[k]:rec,[K.key(b.room)]:{...s,claim:m.digest,status:m.job+' 회신 확인 중'}});
+      const rec={b:K.route(b),digest:m.digest,code:'IN_FLIGHT',recovered:recover};
+      await local.set({[k]:rec,[K.key(b.room)]:{...s,pending:rec.b,job:m.job,claim:m.digest,status:m.job+' 회신 확인 중'}});
       sending=true;
-      tabCall(t,'post',s,{b,job:m.job,digest:m.digest,text})
+      tabCall(t,'post',s,{b,job:m.job,digest:m.digest,text,recover})
         .then(r=>serial(()=>complete(m,r)),()=>serial(()=>complete(m,null)))
         .catch(()=>{}).finally(()=>{sending=false});
       return {code:'IN_FLIGHT'};
