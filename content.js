@@ -6,7 +6,7 @@ window.__AI_TELEGRAM_BRIDGE_CONTENT_LOADED__ = true;
 
 // content.js v5.0
 // Claude, ChatGPT, Gemini, Telegram 범용 지원
-const CTB_RUNTIME_BUILD = '090-16';
+const CTB_RUNTIME_BUILD = '090-17';
 const ctbTelegramRefreshDocumentId =
   Math.random().toString(36).slice(2) +
   Date.now().toString(36);
@@ -12489,76 +12489,28 @@ const direct44=(()=>{
    stats.conflict=+(invalid||ids.size>1);
    return !invalid&&ids.size===1?ids.values().next().value:'';
  }
- // Find the newest complete RUN after our cursor, even with ordinary turns below it.
- // VM scans drive this per-tab clock. A reload advances the next check, not the last activity.
- const fast73=3*60*1000, hour73=60*60*1000;
- let active73=0, due73=0, user73='';
- const key73=()=> 'ctb.idle73.'+room();
- function activity72(){
-   active73=Date.now();
-   due73=active73+fast73;
- }
- // Only automatic scans of an existing conversation can recover a missing page.
- let blankSince90=null, blankLast90=0, blankCount90=0;
- function recoverBlank90(m){
-   const now=Date.now();
-   const reset=()=>{blankSince90=null;blankCount90=0};
-   if(!room()||m.room!==room()||!idle(m.epoch)||state.pending||state.job||state.claim||
-      installing||legacyBusy49()||document.readyState!=='complete'||!navigator.onLine||
-      ctbReadAutoReturnInputState(url()).state!=='missing'||
-      Array.from(document.querySelectorAll('[role="dialog"],dialog[open],[role="menu"],[aria-modal="true"],[data-uploading],'+
-        CHATGPT_ATTACHMENT_REMOVE_SELECTOR+','+CHATGPT_ATTACHMENT_TILE_SELECTOR)).some(chatgpt_isVisible)||
-      Array.from(document.querySelectorAll('input[type=file]')).some(f=>f.files?.length)||
-      Array.from(document.querySelectorAll('textarea,#prompt-textarea,[contenteditable=true],[role=textbox],input[type=text],input[type=search]'))
-        .some(el=>el===document.activeElement||el.value||el.textContent?.trim()||el.querySelector('img,video,audio,[data-mention]'))){
-     reset();return false;
-   }
-   if(blankSince90===null||now-blankLast90>75000||now<blankLast90){
-     blankSince90=now;blankCount90=0;
-   }
-   blankLast90=now;
-   if(++blankCount90<3||now-blankSince90<60000||Date.now()>=m.until)return true;
-   // Persist the limit across reloads, separately for each conversation in this tab.
-   try{
-     const key='ctb.blank90.'+m.room;
-     if(Number(sessionStorage.getItem(key))>now)return true;
-     sessionStorage.setItem(key,String(now+15*60*1000));
-   }catch{return true}
-   reset();
-   location.reload();
-   return true;
- }
- function resume73(){
-   blankSince90=null;blankCount90=0;
-   activity72();
-   user73='';
-   if(!room())return;
-   try{
-     const key=key73(),raw=sessionStorage.getItem(key);
-     if(!raw)return;
-     sessionStorage.removeItem(key);
-     const {last,next,uid}=JSON.parse(raw);
-     if(Number.isSafeInteger(last)&&Number.isSafeInteger(next)&&last<=Date.now()&&
-        next>last&&next<=Date.now()+hour73&&typeof uid==='string'){
-       active73=last;due73=next;user73=uid;
-     }
-   }catch{}
- }
- function idleRefresh72(m,info){
-   const now=Date.now();
-   if(info.uid&&info.uid!==user73){
-     if(user73)activity72();
-     user73=info.uid;
-   }
-   if(now<due73||!idle(m.epoch)||room()!==m.room||now>=m.until)return;
-   if(state.pending||state.job||state.claim||installing||legacyBusy49()||
-      (info.reason&&info.reason!=='ALREADY_HANDLED')||!clean()||
-      document.querySelector('[role="dialog"][aria-modal="true"],dialog[open],[role="menu"]'))return;
-   due73=now+(now-active73<hour73?fast73:hour73);
-   try{
-     sessionStorage.setItem(key73(),JSON.stringify({last:active73,next:due73,uid:user73}));
-   }catch{return}
-   location.reload();
+ // The worker owns the refresh clock. This probe never parses RUN text.
+ let active73=Date.now();
+ function activity72(){active73=Date.now()}
+ function refreshGuard17(m){
+   if(room()!==m.room||state?.epoch!==m.epoch)return 'MOVED';
+   if(chatgpt_isStreaming())return 'STREAMING';
+   if(!idle(m.epoch)||state.pending||state.job||state.claim||installing||legacyBusy49())return 'BUSY';
+   if(!navigator.onLine)return 'OFFLINE';
+   if(document.readyState!=='complete')return 'LOADING';
+   if(Date.now()-active73<15000)return 'RECENT_ACTIVITY';
+   if(document.querySelector('[role="dialog"][aria-modal="true"],dialog[open],[role="menu"]'))return 'MODAL';
+   const f=ctbReadAutoReturnInputState(url());
+   if(f.state==='attachment')return 'ATTACHMENT';
+   if(f.state==='ready'&&!clean())return 'DRAFT';
+   if(!['missing','ready'].includes(f.state))return 'BUSY';
+   if(Array.from(document.querySelectorAll('input[type=file]')).some(n=>n.files?.length)||
+      Array.from(document.querySelectorAll('[data-uploading],'+CHATGPT_ATTACHMENT_REMOVE_SELECTOR+','+
+        CHATGPT_ATTACHMENT_TILE_SELECTOR)).some(chatgpt_isVisible))return 'ATTACHMENT';
+   if(Array.from(document.querySelectorAll('textarea,#prompt-textarea,[contenteditable=true],[role=textbox],input[type=text],input[type=search]'))
+      .some(n=>n.value||(!ctbOnlyHints54(n)&&(n.textContent?.trim()||n.querySelector('img:not(.ProseMirror-separator),video,audio,[data-mention]')))))return 'DRAFT';
+   if(f.state==='missing')return 'NO_INPUT';
+   return latest().entries.length?'CLEAR':'NO_USER_TURN';
  }
  // ChatGPT uses different turn wrappers across conversations.
  const assistantSelector90='[data-message-author-role="assistant"],[data-turn="assistant"],[data-conversation-role="assistant"],[data-chatgpt-search-unit-key$=":assistant"]';
@@ -12670,7 +12622,6 @@ const direct44=(()=>{
  function source(info={}){
    const stop=code=>{info.reason=code;return null};
    const entries=latest().entries;
-   info.noTurns=entries.length===0;
    info.uid=A.idOf(entries.at(-1))||'';
    const marker=entries.findIndex(e=>A.idOf(e)===state.seen);
    const first=entries.findIndex(e=>A.idOf(e)===state.firstUid);
@@ -12764,7 +12715,7 @@ const direct44=(()=>{
    const key=room(),v=++version;
    const changed=lastPath!==url();
    if(changed){
-     resume73();
+     activity72();
      first=key&&intent&&intent.until>=Date.now()?intent:null;intent=null;
      if(!key)draftOn=true;
      lastPath=url();
@@ -12916,7 +12867,6 @@ const direct44=(()=>{
  async function scan(m,info){
 
    if(!idle(m.epoch)||m.room!==room()){
-     if(m.op==='scan')blankSince90=null;
      if(m.op==='scan'&&current()&&!state.unset&&chatgpt_isStreaming())activity72();
      return null;
    }
@@ -12927,12 +12877,6 @@ const direct44=(()=>{
      if(!idle(m.epoch)||m.room!==room()||Date.now()>m.until)return null;
    }
    const a=source(info);
-   if(m.op==='scan'){
-     if(info.noTurns&&recoverBlank90(m))return null;
-     blankSince90=null;
-     if(a)activity72();
-     else idleRefresh72(m,info);
-   }
    if(!a)return null;
    // The VM resolves the original text against its registry, then binds the
    // selected project back to this exact room, answer, epoch and SHA-256.
@@ -13118,6 +13062,7 @@ const direct44=(()=>{
     if(m?.action!=='directTab44'||s.id!==chrome.runtime.id||s.tab)return;
     (async()=>{
       if(!Number.isSafeInteger(m.until)||m.until<Date.now()||m.until>Date.now()+(m.op==='post'?200000:55000))return {code:'EXPIRED'};
+      if(m.op==='refresh17')return {code:refreshGuard17(m)};
       if(m.op==='checkPosted90')return checkPosted90(m);
       if(m.recover){
         if(!idle(m.epoch)||room()!==m.room||!clean()||!K.binding(m.b))return {code:'WAIT'};
@@ -13131,6 +13076,7 @@ const direct44=(()=>{
       const x=returning?replyTarget54(m):await scan(m,info);
       if(m.op==='inspect60')return {code:x?'NEW_RUN':inspectRun90(m,info.reason)};
       if(!x||m.b&&!K.equal(x.b,m.b)){
+        if(m.op==='scan')return {code:'WAIT',reason:info.reason||inspectRun90(m,info.reason)};
         if(returning&&m.op==='check')wait75();
         if(m.op==='post'&&K.job(m.job))save75(m.job,{at:Date.now(),stage:'POST',result:'TARGET_NOT_READY'});
         return {code:'WAIT'};

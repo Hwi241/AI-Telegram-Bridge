@@ -3,7 +3,7 @@
   'use strict';
   const ids = chrome.runtime.getManifest().externally_connectable?.ids;
   const controller = Array.isArray(ids) && ids.length === 1 && /^[a-p]{32}$/.test(ids[0]) ? ids[0] : null;
-  const release='4cae902eb85a21fe12f98f08f8f6b52ceb51ac327e6491fd052a1aacb1db67a6', boot=crypto.randomUUID();
+  const release='ca01554b59bbffdcec887950dea067537faa841e629d835a432a6b4de00b77f4', boot=crypto.randomUUID();
   const active = new Set(['sending','awaiting_job','awaiting_result','collecting_result',
     'delivering','awaiting_gpt','chain_dispatching']);
   let healthy=false, reloading=false;
@@ -103,7 +103,7 @@ function makeDirectKit44(){
 }
 // 011-50. Tokens refer to one document or to a validated sidebar link.
 // Only this worker holds the URLs. No user-supplied URLs or tab IDs.
-function makeRooms50({chrome,K,locked,uuid=()=>crypto.randomUUID(),now=Date.now}){
+function makeRooms50({chrome,K,locked,record=()=>{},uuid=()=>crypto.randomUUID(),now=Date.now}){
   const tabs=chrome.tabs,session=chrome.storage.session,store='ctb.rooms52.session';
   const result=code=>({code});
   const title=s=>String(s||'').replace(/[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g,' ').replace(/\s+/g,' ').trim().slice(0,160);
@@ -250,6 +250,7 @@ function makeRooms50({chrome,K,locked,uuid=()=>crypto.randomUUID(),now=Date.now}
           }
         }
         if(!await valid52(await tabs.get(t.id),r))return 0;
+        if(r.group==='tab')record(t.id,'REFRESH',batch?'MANUAL_ALL':'MANUAL_ONE');
         await tabs.reload(t.id);
         return 1;
       }catch{return 0}
@@ -704,10 +705,114 @@ function chatgpt_getComposerForm(input) {
         });
         return {code:['CLEAR','GENERATING','DRAFT','ATTACHMENT','NO_INPUT','MOVED'].includes(probe?.result)?probe.result:'UNKNOWN'};
     }
-    const rooms=makeRooms50({chrome,K,locked:async()=>!healthy||reloading||sending||await busy()});
+    // Per-tab events contain only time, numeric tab id and internal status codes.
+    let logTail17=Promise.resolve();
+    function event17(tab,kind,code){
+      const at=Date.now();
+      if(typeof code!=='string'||!/^[A-Z0-9_]{1,40}$/.test(code))code='UNKNOWN';
+      logTail17=logTail17.then(async()=>{
+        const key='ctb.events17',rows=(await read(key))||[];
+        const prev=rows.findLast(r=>r.tab===tab&&r.kind===kind);
+        if(prev?.code===code&&at-prev.at<300000)return;
+        rows.push({at,tab,kind,code});
+        await local.set({[key]:rows.slice(-500)});
+      }).catch(()=>{});
+    }
+    // One independent clock per tab. A failed scan never postpones this clock.
+    function schedule17(clock,code,now){
+      if(clock.since==null||now<clock.since)clock.since=now;
+      const missing=['NO_INPUT','NO_USER_TURN','NO_RESPONSE'].includes(code);
+      if(!missing||now-clock.last>75000)delete clock.bad;
+      clock.last=now;
+      if(missing)clock.bad??=now;
+      if(!missing&&code!=='CLEAR')return code;
+      if(now-clock.attempt<60000)return 'COOLDOWN';
+      if(missing)return now-clock.bad>=60000?'RECOVER':'WAIT_RECOVERY';
+      return now-clock.since>=180000?'REFRESH':'WAIT_INTERVAL';
+    }
+    // Isolated fallback for a nonresponding listener. Never assume timeout means safe.
+    function fallback17(expected){
+      if(location.href!==expected||document.readyState!=='complete'||!navigator.onLine)return 'MOVED';
+      if(document.querySelector('dialog[open],[role="dialog"],[role="menu"],[data-testid*="stop"],[aria-label*="Stop"],[aria-label*="중지"],[data-uploading],form [role="progressbar"],[data-testid*="attachment"],[class*="file-tile"]'))return 'BUSY';
+      const inputs=document.querySelectorAll('input[type=file],textarea,#prompt-textarea,[contenteditable=true],[role=textbox],input[type=text],input[type=search]');
+      if(Array.from(inputs).some(n=>n===document.activeElement||n.files?.length||n.value||n.textContent?.trim()||n.querySelector('img:not(.ProseMirror-separator),video,audio,[data-mention]')))return 'DRAFT';
+      return 'SAFE';
+    }
+    async function monitor17(t){
+      const id=t.id,room=chat(t),key='ctb.clock17.'+id;
+      const note=code=>event17(id,'PAGE',code);
+      const st=await read(K.key(room));
+      const blocked=s=>!healthy||reloading||sending||!s?.on||s.hold||s.pending||s.job||s.claim;
+      if(blocked(st)||await busy(room))return note(!st?.on?'OFF':'BUSY');
+      if(!t.discarded&&(t.pendingUrl||t.status!=='complete'))return note('LOADING');
+      const probe=async()=>{const r=await tabCall(t,'refresh17',st);return r?.code==='HOLD'?'NO_RESPONSE':r?.code||'NO_RESPONSE'};
+      const code=t.discarded?'NO_RESPONSE':await probe();
+      note(code);
+      const saved=(await session.get(key))[key];
+      const clock=saved?.epoch===st.epoch?saved:{epoch:st.epoch};
+      if(clock.awaiting&&['CLEAR','NO_INPUT','NO_USER_TURN','NO_RESPONSE'].includes(code)){
+        event17(id,'RESULT',code==='CLEAR'?'RESTORED':code);
+        if(code==='CLEAR')delete clock.awaiting;
+      }
+      const decision=schedule17(clock,code,Date.now());
+      await session.set({[key]:clock});
+      const log=result=>event17(id,'REFRESH',result);
+      if(!['REFRESH','RECOVER'].includes(decision))return log(decision);
+      const same=tab=>tab&&!tab.incognito&&!tab.pendingUrl&&tab.url===t.url&&tab.discarded===t.discarded&&
+        (tab.discarded||tab.status==='complete');
+      if(!same(await chrome.tabs.get(id)))return log('MOVED');
+      if(!t.discarded){
+        const final=await probe();
+        if(final!==code)return log('STATE_CHANGED');
+        if(final==='NO_RESPONSE'){
+          const [check]=await chrome.scripting.executeScript({target:{tabId:id,frameIds:[0]},world:'ISOLATED',func:fallback17,args:[t.url]});
+          if(check?.result!=='SAFE')return log(check?.result||'UNVERIFIED');
+        }
+      }
+      const verifiedAt=Date.now();
+      await serial(async()=>{
+        const s=await read(K.key(room));
+        if(blocked(s)||s.epoch!==st.epoch||await busy(room)||!same(await chrome.tabs.get(id)))return log('STATE_CHANGED');
+        if(Date.now()-verifiedAt>750)return log('CHECK_EXPIRED');
+        clock.attempt=clock.since=Date.now();clock.awaiting=true;delete clock.bad;
+        await session.set({[key]:clock});
+        log(decision);
+        await chrome.tabs.reload(id);
+      });
+    }
+    const alarm17='ctb.refresh17';
+    const watching17=new Set();
+    async function sweep17(){
+      if(!healthy||reloading)return;
+      const tabs=await chrome.tabs.query({url:['https://chatgpt.com/*','https://chat.openai.com/*']});
+      await Promise.all(tabs.filter(t=>!t.incognito&&chat(t)).map(async t=>{
+        if(watching17.has(t.id))return;
+        watching17.add(t.id);
+        try{await monitor17(t)}catch{event17(t.id,'REFRESH','ERROR')}
+        finally{watching17.delete(t.id)}
+      }));
+    }
+    chrome.tabs.onUpdated.addListener((id,change,t)=>{
+      if(t.incognito||!chat(t))return;
+      if(change.status==='loading'||change.status==='complete')
+        event17(id,'NAV',change.status.toUpperCase());
+      if(change.discarded===true)event17(id,'NAV','DISCARDED');
+    });
+    chrome.tabs.onRemoved.addListener(id=>session.remove('ctb.clock17.'+id).catch(()=>{}));
+    chrome.alarms.onAlarm.addListener(a=>{
+      if(a.name===alarm17)sweep17().catch(()=>event17(0,'REFRESH','SWEEP_ERROR'));
+    });
+    chrome.alarms.get(alarm17).then(a=>{
+      if(!a)return chrome.alarms.create(alarm17,{periodInMinutes:0.5});
+    }).catch(()=>event17(0,'REFRESH','ALARM_ERROR'));
+    const rooms=makeRooms50({chrome,K,record:event17,locked:async()=>!healthy||reloading||sending||await busy()});
     async function run(m){
       if(!healthy||reloading||!m||typeof m.op!=='string')return hold();
       if(['disable64','restore64','prefs64'].includes(m.op))return preferences64(m.op);
+      if(m.op==='events17'){
+        const rows=(await read('ctb.events17'))||[];
+        return {code:'EVENTS',rows:rows.filter(r=>(!m.tab||m.tab===r.tab)&&(!m.before||r.at<m.before)).slice(-60)};
+      }
       if(['input60','inspect60'].includes(m.op))return check60(m);
       if(m.op==='rooms50')return rooms(m);
       if(m.op==='ping')return {code:'READY44',release,sending};
@@ -752,10 +857,14 @@ function chatgpt_getComposerForm(input) {
         const states=await local.get(tabs.map(t=>K.key(chat(t))));
         for(let i=0;i<tabs.length;i++){
           const t=tabs[cursor++%tabs.length],s=states[K.key(chat(t))];
-          if(!s?.on||s.hold||s.claim||s.job||await busy(s.room))continue;
+          if(!s?.on||s.hold||s.claim||s.job||await busy(s.room)){
+            event17(t.id,'SCAN',!s?.on?'OFF':s.hold?'HOLD':'JOB_BUSY');continue;
+          }
           const a=await tabCall(t,'scan',s);
-          if(unavailable82.has(t.id))return {code:'EMPTY'};
-          if(a?.code!=='FOUND'||!K.eligible(s,a.b)||typeof a.raw!=='string')continue;
+          event17(t.id,'SCAN',unavailable82.has(t.id)?'NO_RESPONSE':a?.reason||a?.code||'EMPTY');
+          if(unavailable82.has(t.id))continue;
+          if(a?.code!=='FOUND')continue;
+          if(!K.eligible(s,a.b)||typeof a.raw!=='string'){event17(t.id,'SCAN','INELIGIBLE');continue}
           if((await find(s.room))?.id!==t.id)return hold();
           return {code:'FOUND',b:K.route(a.b),data:encode(a.raw)};
         }
