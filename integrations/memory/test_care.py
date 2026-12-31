@@ -70,6 +70,17 @@ class Care(unittest.TestCase):
         with patch.object(h.time,'sleep'),patch.object(h.time,'monotonic',side_effect=[0,1,70]),patch.object(h,'snapshot',return_value=('a',{5:'https://chatgpt.com/c/two'})):
             self.assertFalse(h.wait_ready(page))
 
+    def test_renderer_crash(self):
+        page=('a',{5:'https://chatgpt.com/c/one'})
+        with patch.object(h.time,'sleep'),patch.object(h.time,'monotonic',side_effect=[0,3,6,9,12,15,70]),patch.object(h,'snapshot',side_effect=[page,page,page,RuntimeError(),page]):
+            self.assertFalse(h.wait_ready(page))
+
+    def test_receipt(self):
+        events=dict(code='EVENTS',rows=[dict(at=100000,kind='RECEIPT')])
+        self.assertRaises(h.Defer,h.protect_receipt,events,279)
+        h.protect_receipt(events,280)
+        self.assertRaises(h.Defer,h.protect_receipt,{},300)
+
     def test_guard(self):
         with patch.object(c,'idle',return_value=False),patch.object(c.subprocess,'run') as remote:
             c.main()

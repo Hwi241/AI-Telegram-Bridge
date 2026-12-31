@@ -142,13 +142,16 @@ def identity(snap):
 
 def wait_ready(expected, timeout=65):
     end = time.monotonic()+timeout
+    stable = 0
     while time.monotonic()<end:
         time.sleep(3)
         try:
-            if identity(snapshot(True))==identity(expected):
+            stable = stable + 1 if identity(snapshot(True))==identity(expected) else 0
+            # A renderer can crash several seconds after reporting ready.
+            if stable >= 5:
                 return True
         except (SystemExit,Exception):
-            pass
+            stable = 0
     return False
 
 
@@ -188,6 +191,13 @@ def unlocked_snapshot():
         return snapshot()
 
 
+def protect_receipt(events, now):
+    require(events.get('code')=='EVENTS','EVENTS_UNAVAILABLE')
+    for event in events['rows']:
+        if event.get('kind')=='RECEIPT' and now-event['at']/1000 < 180:
+            raise Defer('RECENT_RECEIPT')
+
+
 def care(action,state,record):
     before = unlocked_snapshot()
     time.sleep(3)
@@ -201,7 +211,11 @@ def care(action,state,record):
             with (api['STATE']/'lock').open('a') as lock:
                 fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
                 require(snapshot()==before and pid==browser_pid(),'TAB_CHANGED')
-                require(action=='DAILY' or memory()['available'] < (400 if hard else 700),'PRESSURE_ENDED')
+                protect_receipt(ask(op='events17'),time.time())
+                metrics=memory()
+                require(action=='DAILY' or metrics['available'] < (400 if hard else 700),'PRESSURE_ENDED')
+                # Reloading reuses the same renderer and can increase peak RSS.
+                require(hard or metrics['largest'] < 2560,'RENDERER_PRESSURE')
                 now=time.time()
                 state['restart' if hard else 'reload']=now
                 state['pending']=int(now)

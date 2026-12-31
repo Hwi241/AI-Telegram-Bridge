@@ -11,14 +11,16 @@ function section(start,end){
 const test = Function('o',`
   let now=0;
   const Date={now:()=>now}, sleep=async ms=>{now+=ms};
-  const entry={message:{isConnected:true,pos:2}}, expected='report';
+  const trace={},K={validId:id=>!!id};
+  const entry={id:2,message:{isConnected:true,pos:2}}, expected='report';
   const document={hidden:true,querySelectorAll:selector=>selector.includes(o.selector)?
     [{textContent:'answer',pos:o.before?1:3}]:[]};
-  const A={after:(a,b)=>a.pos<b.pos,visible:()=>true,idOf:()=>1};
-  const state={epoch:1,job:'job',claim:'checksum'}, b={epoch:1,room:'origin'};
+  const A={after:(a,b)=>a.pos<b.pos,visible:()=>true,idOf:e=>e.id};
+  const state={epoch:1,job:'job',claim:'checksum'}, b={uid:1,epoch:1,room:'origin'};
   const current=()=>true, orig='url',url=()=>orig,room=()=>o.switched?'other':'origin';
   const m={until:190000,job:state.job,digest:state.claim};
-  const x={source:{}}, latest=()=>({}),ctbFindNewGptUserTurn=()=>o.missing?null:entry;
+  const old={id:1},prev={last:old,entries:o.repeat?[entry,old]:[old]};
+  const x={source:{prev}}, latest=()=>({last:o.virtual?entry:null}),ctbFindNewGptUserTurn=()=>o.missing||o.virtual||now<(o.delay||0)?null:entry;
   const ctbGptPostedInlineMatches=(e,t)=>e===entry&&t===expected&&!o.mismatch;
   const chatgpt_isStreaming=()=>!!o.streaming;
   ${section(' const assistantSelector90=', ' // Never return text,')}
@@ -29,12 +31,14 @@ const test = Function('o',`
     assert.equal((await test({selector})).code,'OBSERVED');
   }
   for(const [opts,code] of [
+    [{virtual:true,streaming:true},'OBSERVED'],[{virtual:true,repeat:true,streaming:true},'NO_NEW_TURN'],
+    [{virtual:true,mismatch:true,streaming:true},'NO_NEW_TURN'],[{delay:55000,streaming:true},'OBSERVED'],
     [{switched:true},'CHANGED'],[{missing:true},'NO_NEW_TURN'],
     [{mismatch:true,streaming:true},'BODY_UNCONFIRMED'],
     [{selector:'data-turn=',before:true},'ANSWER_NOT_STARTED'],
     [{},'ANSWER_NOT_STARTED'],[{streaming:true},'OBSERVED']
   ]) assert.equal((await test(opts)).code,code);
-  console.log('10 receipt scenarios passed');
+  console.log('14 receipt scenarios passed');
 })();
 
 // Inline formatting must preserve all non-formatting characters.

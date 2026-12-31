@@ -3,7 +3,7 @@
   'use strict';
   const ids = chrome.runtime.getManifest().externally_connectable?.ids;
   const controller = Array.isArray(ids) && ids.length === 1 && /^[a-p]{32}$/.test(ids[0]) ? ids[0] : null;
-  const release='ca01554b59bbffdcec887950dea067537faa841e629d835a432a6b4de00b77f4', boot=crypto.randomUUID();
+  const release='5e45c71499eaf9e464e9c3c8942ec56f298aa2fdf53f825cef279f0532adf2f9', boot=crypto.randomUUID();
   const active = new Set(['sending','awaiting_job','awaiting_result','collecting_result',
     'delivering','awaiting_gpt','chain_dispatching']);
   let healthy=false, reloading=false;
@@ -525,6 +525,13 @@ function makeRooms50({chrome,K,locked,record=()=>{},uuid=()=>crypto.randomUUID()
       const k='ctb.once44.'+m.job,rec=await read(k);
       if(rec?.code!=='IN_FLIGHT'||rec.digest!==m.digest||!K.equal(rec.b,m.b))return;
       const success=result?.code==='OBSERVED';
+      // A busy job must not leave an overdue refresh poised to wipe a late reply.
+      const tab=await find(m.b.room).catch(()=>null);
+      if(tab){
+        const now=Date.now();
+        await session.set({['ctb.clock17.'+tab.id]:{epoch:m.b.epoch,since:now,attempt:now}}).catch(()=>{});
+        event17(tab.id,'RECEIPT',result?.code||'NO_REPLY');
+      }
       const reason=/^[A-Z_]{2,32}$/.test(result?.code)?result.code:'NO_REPLY';
       // HOLD is this job's wire receipt in VM52. It must never pause the room.
       const receipt={...rec,code:success?'OBSERVED':'HOLD',reason};
@@ -829,7 +836,7 @@ function chatgpt_getComposerForm(input) {
         const rec=await read('ctb.once44.'+m.job),data=await read('ctb.trace75.'+m.job);
         const tag=v=>typeof v==='string'&&/^[A-Z_]{1,36}$/.test(v)?v:'NONE';
         const trace={};
-        if(data)for(const k of 'at stage last result waitReason ms bytes length lines hidden focus modal streaming dispatched prevented inputs immediate peak chars firstTextMs files uploading filesSeen button readySeen clicks verify checks verifyReason sameRoom sameEditor jobMatch fallback inputMs buttonMs sampleError'.split(' ')){
+        if(data)for(const k of 'at stage last result waitReason ms bytes length lines hidden focus modal streaming dispatched prevented inputs immediate peak chars firstTextMs files uploading filesSeen button readySeen turns newTurn streamSeen pageError offline clicks verify checks verifyReason sameRoom sameEditor jobMatch fallback inputMs buttonMs sampleError'.split(' ')){
           const v=data[k];
           if(Number.isSafeInteger(v)||['stage','last','result','waitReason','verifyReason','button'].includes(k)&&tag(v)!=='NONE')trace[k]=v;
         }
@@ -895,14 +902,21 @@ function chatgpt_getComposerForm(input) {
         await write(b.room,waiting57(b,m.job+' 중단'));
         return {code:'LINKED'};
       }
-      // A manual recovery can only resume a proven pre-click failure once.
-      const recover=m.op==='resumeUnclicked'&&K.job(m.job)&&K.hex(m.digest);
+      // Explicit operator recovery only. Never retry a click on a timer.
+      const missing=m.op==='resumeMissing';
+      const recover=(missing||m.op==='resumeUnclicked')&&K.job(m.job)&&K.hex(m.digest);
+      let afterFailure=0;
       if(recover){
         const rec=await read('ctb.once44.'+m.job),d=await read('ctb.trace75.'+m.job);
-        if(rec?.code!=='HOLD'||rec.reason!=='TAB_CHANGED'||rec.recovered||
-           rec.digest!==m.digest||!K.equal(rec.b,b)||d?.stage!=='END'||d.result!==rec.reason||
-           d.last!=='VERIFY'||d.clicks!==0||d.verify!==0||d.chars!==0||
+        if(rec?.code!=='HOLD'||rec.recovered||rec.digest!==m.digest||!K.equal(rec.b,b)||
+           d?.stage!=='END'||d.result!==rec.reason||d.chars!==0||
            s.job||s.hold||s.pending||s.base!==b.aid||s.seen!==b.uid)return hold();
+        if(missing){
+          afterFailure=d.at+d.ms;
+          if(rec.reason!=='NO_NEW_TURN'||d.last!=='CLICKED'||d.clicks!==1||d.verify!==1||
+             d.streamSeen||d.newTurn||!Number.isSafeInteger(afterFailure)||
+             Date.now()-afterFailure<120000)return hold();
+        }else if(rec.reason!=='TAB_CHANGED'||d.last!=='VERIFY'||d.clicks!==0||d.verify!==0)return hold();
       }else if(!K.eligible(s,b))return hold();
       if(s.claim)return hold();
       if(m.op==='link'){
@@ -912,7 +926,7 @@ function chatgpt_getComposerForm(input) {
       }
       const t=await find(b.room);if(!t)return {code:'WAIT'};
       if(await busy(b.room))return {code:'WAIT'};
-      const checked=await tabCall(t,recover?'recoverCheck':'check',s,{b,recover});
+      const checked=await tabCall(t,recover?'recoverCheck':'check',s,{b,recover,afterFailure,digest:m.digest});
       if(checked?.code!=='READY'||(!recover&&!K.equal(checked.b,b))||(await find(b.room))?.id!==t.id)return {code:'WAIT'};
       if(m.op==='bind'){
         if(s.job)return hold();
@@ -933,7 +947,7 @@ function chatgpt_getComposerForm(input) {
       const rec={b:K.route(b),digest:m.digest,code:'IN_FLIGHT',recovered:recover};
       await local.set({[k]:rec,[K.key(b.room)]:{...s,pending:rec.b,job:m.job,claim:m.digest,status:m.job+' 회신 확인 중'}});
       sending=true;
-      tabCall(t,'post',s,{b,job:m.job,digest:m.digest,text,recover})
+      tabCall(t,'post',s,{b,job:m.job,digest:m.digest,text,recover,afterFailure})
         .then(r=>serial(()=>complete(m,r)),()=>serial(()=>complete(m,null)))
         .catch(()=>{}).finally(()=>{sending=false});
       return {code:'IN_FLIGHT'};

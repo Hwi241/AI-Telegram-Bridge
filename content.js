@@ -6,7 +6,7 @@ window.__AI_TELEGRAM_BRIDGE_CONTENT_LOADED__ = true;
 
 // content.js v5.0
 // Claude, ChatGPT, Gemini, Telegram 범용 지원
-const CTB_RUNTIME_BUILD = '090-17';
+const CTB_RUNTIME_BUILD = '090-20';
 const ctbTelegramRefreshDocumentId =
   Math.random().toString(36).slice(2) +
   Date.now().toString(36);
@@ -4220,7 +4220,8 @@ async function chatgpt_sendDirect63(input,text,options) {
  while(Date.now()<buttonEnd){
    if(!guard())return blocked('GUARD_HOLD');
    if(options.notice63()){await pause();continue}
-   if(!ready()){await pause();continue}
+   // Large pastes can briefly enable the button before the editor commits.
+   if(!ready()||(text.length>=4000&&Date.now()-received<1500)){await pause();continue}
    trace?.buttonReady(Date.now()-received);
    trace?.record('VERIFY');
    // Verification is read-only. Retry it before the sole click, never the click.
@@ -12978,6 +12979,11 @@ const direct44=(()=>{
        if(ready)d.readySeen=1;
        if(n>d.peak){d.peak=n;if(!d.firstTextMs)d.firstTextMs=Date.now()-start}
      },
+     observe(count,seen,streaming){
+       d.turns=count;if(seen)d.newTurn=1;if(streaming)d.streamSeen=1;
+       if(document.querySelector('[data-testid="conversation-turn-error"],[data-testid="error-message"]'))d.pageError=1;
+       if(!navigator.onLine)d.offline=1;
+     },
      clicked(){d.clicks++;record('CLICKED')},
      finish(code){
        try{if(watching)input.removeEventListener('input',seen,true)}catch{}
@@ -13033,12 +13039,21 @@ const direct44=(()=>{
      });
      if(!receipt?.ok||!receipt.sent)return {code:touched?'USER_EDIT':receipt?.code||'INPUT_NOT_READY'};
      // One click only. A different user turn cannot confirm this report.
-     const end=Math.min(m.until,Date.now()+45000);
+     const end=Math.min(m.until,Date.now()+90000);
      let sawTurn=false, matched=false;
      while(Date.now()<end){
        if(!current()||state.epoch!==b.epoch||url()!==orig||room()!==b.room||
           state.job!==m.job||state.claim!==m.digest)return {code:'CHANGED'};
-       const posted=ctbFindNewGptUserTurn(x.source.prev,latest());
+       const snap=latest(),prev=x.source.prev;
+       let posted=ctbFindNewGptUserTurn(prev,snap);
+       // The previous turn can be virtualized away. Require a new stable id,
+       // the full report and the original baseline before accepting that case.
+       if(!posted&&snap.last&&prev?.last&&A.idOf(prev.last)===b.uid){
+         const id=A.idOf(snap.last);
+         if(K.validId(id)&&id!==b.uid&&!prev.entries.some(e=>A.idOf(e)===id)&&
+            matchesReport90(snap.last,expected))posted=snap.last;
+       }
+       trace?.observe?.(snap.entries?.length||0,!!posted,chatgpt_isStreaming());
        if(posted){
          sawTurn=true;
          if(matchesReport90(posted,expected)){
@@ -13069,6 +13084,12 @@ const direct44=(()=>{
         const a=source({recover:true});
         if(!a||a.uid!==m.b.uid||a.aid!==m.b.aid||await A.hash(a.text)!==m.b.hash||
            A.idOf(latest().last)!==a.uid)return {code:'CHANGED'};
+        if(m.afterFailure){
+          if(performance.timeOrigin<=m.afterFailure||document.readyState!=='complete'||!navigator.onLine||
+             document.querySelector('[role="dialog"][aria-modal="true"],[data-testid="conversation-turn-error"]'))return {code:'WAIT'};
+          const posted=await checkPosted90(m);
+          if(posted.code!=='NOT_IN_RECENT_TURNS'||A.idOf(latest().last)!==a.uid)return {code:'CHANGED'};
+        }
         if(m.op==='recoverCheck')return {code:'READY'};
       }
       const returning=m.op==='post'||(m.op==='check'&&state?.job);

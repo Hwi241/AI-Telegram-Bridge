@@ -10,3 +10,5 @@ VM 사용자 타이머 `ai-tg-care.timer`가 매분 `controller.py`를 실행한
 - VM에서 `systemctl --user status ai-tg-care.timer`, `journalctl --user -u ai-tg-care.service`로 확인한다. 중지는 `systemctl --user disable --now ai-tg-care.timer`로 한다. 기존 메모리 수집은 계속된다.
 
 VM 설치본은 `~/.local/lib/ai-tg-care/controller.py`, 노트북 설치본은 `~/.local/share/ai-tg-memory/host.py`에 있다. 모의 검사는 이 디렉터리에서 `python3 -B test_care.py`로 실행한다.
+
+회신 직후 3분간 메모리 정리를 보류한다. 전용 Chrome의 가장 큰 프로세스가 2,560MiB 이상이면 같은 렌더러를 재사용하는 메모리 정리용 탭 갱신을 보류한다. 심각한 메모리 부족 시의 전용 브라우저 재시작 기준은 유지한다. 정리 후에는 3초 간격으로 5회 연속 대화방과 확장 상태를 확인해야 성공으로 기록한다.
