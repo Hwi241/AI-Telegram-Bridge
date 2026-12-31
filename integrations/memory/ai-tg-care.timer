@@ -1,0 +1,10 @@
+[Unit]
+Description=Check AI-TG browser memory and scheduled care every minute
+
+[Timer]
+OnCalendar=*-*-* *:*:15
+AccuracySec=2s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

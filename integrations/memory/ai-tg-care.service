@@ -1,0 +1,8 @@
+[Unit]
+Description=AI-TG dedicated Chrome memory care
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/bin/python3 -B %h/.local/lib/ai-tg-care/controller.py
+TimeoutStartSec=11min
