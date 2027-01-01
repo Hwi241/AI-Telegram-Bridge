@@ -6,7 +6,7 @@ window.__AI_TELEGRAM_BRIDGE_CONTENT_LOADED__ = true;
 
 // content.js v5.0
 // Claude, ChatGPT, Gemini, Telegram 범용 지원
-const CTB_RUNTIME_BUILD = '090-20';
+const CTB_RUNTIME_BUILD = '090-27';
 const ctbTelegramRefreshDocumentId =
   Math.random().toString(36).slice(2) +
   Date.now().toString(36);
@@ -12548,8 +12548,25 @@ const direct44=(()=>{
    const fence=String.fromCharCode(96).repeat(3);
    return ['text','','plaintext','markdown','md'].map(lang=>fence+lang+'\n'+text.replace(/\n+$/,'')+'\n'+fence);
  }
+ const expandedReports90=new WeakSet();
+ function expandReport90(node,expected){
+   if(!node?.isConnected||expandedReports90.has(node)||!node.querySelectorAll)return false;
+   const buttons=Array.from(node.querySelectorAll('button')).filter(b=>
+     /^(?:더 보기|더보기|펼치기|전체 보기|show more|read more|expand)$/i.test(b.innerText.trim())&&
+     !b.disabled&&!b.form&&!b.closest('a,pre,code,[contenteditable="true"]')&&!b.closest('[hidden],[inert]'));
+   if(buttons.length!==1)return false;
+   const preview=chatgpt_getComparableText(postedBody90(node).innerText);
+   const full=chatgpt_getComparableText(expected);
+   // A prefix authorizes expansion only. Receipt still requires the complete body.
+   if(preview.length<128||preview.length>=full.length||!full.startsWith(preview.slice(0,128)))return false;
+   expandedReports90.add(node);
+   buttons[0].click();
+   return true;
+ }
  function matchesReport90(entry,expected){
    if(ctbGptPostedInlineMatches(entry,expected))return true;
+   // A collapsed turn can be offscreen. Re-read it on the next receipt poll.
+   if(expandReport90(entry.message,expected))return false;
    if(!entry.message?.isConnected||!expected.includes('`'))return false;
    if(expected.startsWith('```')&&fenced90(entry.message).some(t=>K.normalizeReply(t)===K.normalizeReply(expected)))return true;
    const source=inlineSource90(postedBody90(entry.message));

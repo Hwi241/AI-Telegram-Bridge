@@ -82,3 +82,27 @@ const block={querySelector:()=>null,querySelectorAll:()=>[]};
 assert(fenceTest({querySelectorAll:()=>[block]}).includes('\x60\x60\x60text\none\ntwo\n\x60\x60\x60'));
 assert.deepEqual(fenceTest({querySelectorAll:()=>[block,block]}),[]);
 assert.deepEqual(fenceTest({querySelectorAll:()=>[{querySelector:()=>true}]}),[]);
+
+// A long preview may authorize one expansion, never an acknowledgement.
+const compare=Function('ctbGptPostedInlineMatches','chatgpt_getComparableText',
+  section(' function postedBody90(', ' // Never return text,')+'return matchesReport90;')(
+    (entry,text)=>entry.message.innerText===text,s=>s.replace(/\s+/g,' ').trim());
+const longReport='[stage] '+('report line\n'.repeat(900))+'final result';
+function preview(label,expected=longReport){
+  const button={innerText:label,closest:()=>null,click(){this.clicked=(this.clicked||0)+1}};
+  const message={isConnected:true,innerText:expected.slice(0,10000),querySelector:()=>null,
+    querySelectorAll:()=>[button]};
+  return {message,button};
+}
+const folded=preview('더 보기');
+assert(!compare(folded,longReport));
+assert(!compare(folded,longReport));
+assert.equal(folded.button.clicked,1);
+folded.message.innerText=longReport.slice(0,-1);
+assert(!compare(folded,longReport));
+folded.message.innerText=longReport;
+assert(compare(folded,longReport));
+for(const other of [preview('Send'),preview('Show more','different '+longReport)]){
+  assert(!compare(other,longReport));
+  assert(!other.button.clicked);
+}
