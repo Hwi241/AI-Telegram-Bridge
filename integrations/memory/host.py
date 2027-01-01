@@ -169,13 +169,25 @@ def browser_pid():
     return pid
 
 
-def restart(handle):
+def lock_released(pid):
+    # Chrome can leave its own symlink on exit. Let Chrome reclaim it.
+    if Path('/proc', str(pid)).exists():
+        return False
+    try:
+        return os.readlink(api['PROFILE']/'SingletonLock') == f'{socket.gethostname()}-{pid}'
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
+def restart(handle, pid):
     # SIGTERM only to the verified main process. Never kill renderers or VMs.
     signal.pidfd_send_signal(handle, signal.SIGTERM)
     for _ in range(45):
         time.sleep(1)
         if (api['service51']()=='absent' and not api['running51']()
-                and not os.path.lexists(api['PROFILE']/'SingletonLock')):
+                and lock_released(pid)):
             subprocess.run([api['TRANSIENT51'],'--user','--collect','--no-block','--quiet',
                 '--unit='+api['BROWSER51'],'--property=Restart=no',api['LAUNCHER51'],
                 '--user-data-dir='+str(api['PROFILE']),'--profile-directory=Default',
@@ -222,7 +234,7 @@ def care(action,state,record):
                 save(state)
                 record['attempted']=True
                 if hard:
-                    restart(handle)
+                    restart(handle, pid)
                 else:
                     tabs('reload',str(tid))
         finally:

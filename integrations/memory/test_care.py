@@ -42,13 +42,30 @@ class Care(unittest.TestCase):
         api={'service51':lambda:'absent','running51':lambda:False,'PROFILE':h.Path('/mock'),
              'TRANSIENT51':'systemd-run','BROWSER51':'ai-tg-browser-01151.service','LAUNCHER51':'chrome'}
         with patch.object(h,'api',api,create=True),patch.object(h.signal,'pidfd_send_signal') as stop,patch.object(h.time,'sleep'),patch.object(h.subprocess,'run') as start:
-            h.restart(12)
+            h.restart(12, 2147483647)
             stop.assert_called_once_with(12,h.signal.SIGTERM)
             self.assertIn('--restore-last-session',start.call_args.args[0])
             self.assertIn('--user-data-dir=/mock',start.call_args.args[0])
             api['running51']=lambda:True
-            self.assertRaises(RuntimeError,h.restart,12)
+            self.assertRaises(RuntimeError,h.restart,12,2147483647)
             start.assert_called_once()
+
+    def test_singleton(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(h,'api',{'PROFILE':h.Path(d)},create=True):
+            lock=h.Path(d)/'SingletonLock'
+            dead=2147483647  # outside Linux PID range
+            self.assertTrue(h.lock_released(dead))
+            for owner,pid,allowed in [
+                (f'{h.socket.gethostname()}-{dead}',dead,True),
+                (f'{h.socket.gethostname()}-{dead}',dead-1,False),
+                (f'other-{dead}',dead,False),
+                (f'{h.socket.gethostname()}-{h.os.getpid()}',h.os.getpid(),False)]:
+                lock.symlink_to(owner)
+                self.assertEqual(h.lock_released(pid),allowed)
+                self.assertEqual(h.os.readlink(lock),owner)
+                lock.unlink()
+            lock.touch()
+            self.assertFalse(h.lock_released(dead))
 
     def test_failure_notice_once(self):
         with tempfile.TemporaryDirectory() as d:
